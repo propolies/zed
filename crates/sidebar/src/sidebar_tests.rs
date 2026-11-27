@@ -1,4 +1,5 @@
 use super::*;
+
 use acp_thread::{AcpThread, PermissionOptions, StubAgentConnection};
 use agent::ThreadStore;
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
@@ -36,6 +37,47 @@ use workspace::{
     dock::{DockPosition, PanelEvent, test::TestPanel},
     item::test::TestItem,
 };
+
+#[test]
+fn test_thread_branch_label_extracts_issue_and_formats_title() {
+    for (branch, title, user, issue) in [
+        (
+            "propolies/fas-12-test-branch-name",
+            "Test branch name",
+            Some("propolies"),
+            Some("fas-12"),
+        ),
+        (
+            "fas-12-test-branch-name",
+            "Test branch name",
+            None,
+            Some("fas-12"),
+        ),
+        (
+            "propolies/FAS-12-fix-2026-release",
+            "Fix 2026 release",
+            Some("propolies"),
+            Some("FAS-12"),
+        ),
+        (
+            "propolies/fix-thread-layout",
+            "Fix thread layout",
+            Some("propolies"),
+            None,
+        ),
+        ("main", "Main", None, None),
+    ] {
+        let worktrees = [ThreadItemWorktreeInfo {
+            branch_name: Some(branch.into()),
+            ..Default::default()
+        }];
+        let label = thread_branch_label(&worktrees).expect("branch label");
+        assert_eq!(label.title.as_ref(), title);
+        assert_eq!(label.user.as_deref(), user);
+        assert_eq!(label.issue.as_deref(), issue);
+    }
+    assert!(thread_branch_label(&[]).is_none());
+}
 
 fn use_unique_metadata_databases(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};

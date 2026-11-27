@@ -14975,6 +14975,11 @@ mod tests {
 
         // Case 1: no agent override. The new thread should land in
         // `retained_threads` and `selected_agent` should be unchanged.
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.activate_new_thread(false, AgentThreadSource::AgentPanel, window, cx);
+        });
+        let active_thread_id = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx));
+        assert!(active_thread_id.is_some());
         let no_override_id = panel.update_in(&mut cx, |panel, window, cx| {
             panel.create_thread_with_options(
                 CreateThreadOptions::default(),
@@ -14984,7 +14989,8 @@ mod tests {
             )
         });
 
-        panel.read_with(&cx, |panel, _cx| {
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), active_thread_id);
             assert!(
                 panel.retained_threads.contains_key(&no_override_id),
                 "thread created via create_thread_with_options should be retained"
@@ -15016,7 +15022,8 @@ mod tests {
             )
         });
 
-        panel.read_with(&cx, |panel, _cx| {
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), active_thread_id);
             assert!(
                 panel.retained_threads.contains_key(&override_id),
                 "thread created with an agent override should also be retained"

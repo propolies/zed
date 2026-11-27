@@ -47,6 +47,9 @@ pub struct ThreadItem {
     title_generating: bool,
     highlight_positions: Vec<usize>,
     timestamp: SharedString,
+    branch_layout: bool,
+    branch_user: Option<SharedString>,
+    branch_issue: Option<SharedString>,
     notified: bool,
     status: AgentThreadStatus,
     selected: bool,
@@ -81,6 +84,9 @@ impl ThreadItem {
             title_generating: false,
             highlight_positions: Vec::new(),
             timestamp: "".into(),
+            branch_layout: false,
+            branch_user: None,
+            branch_issue: None,
             notified: false,
             status: AgentThreadStatus::default(),
             selected: false,
@@ -103,6 +109,17 @@ impl ThreadItem {
 
     pub fn timestamp(mut self, timestamp: impl Into<SharedString>) -> Self {
         self.timestamp = timestamp.into();
+        self
+    }
+
+    pub fn branch_layout(
+        mut self,
+        user: Option<SharedString>,
+        issue: Option<SharedString>,
+    ) -> Self {
+        self.branch_layout = true;
+        self.branch_user = user;
+        self.branch_issue = issue;
         self
     }
 
@@ -347,6 +364,8 @@ impl RenderOnce for ThreadItem {
             icon_container().child(agent_icon).into_any_element()
         };
 
+        let mut icon = Some(icon);
+        let branch_layout = self.branch_layout;
         let title = self.title;
         let highlight_positions = self.highlight_positions;
 
@@ -452,7 +471,7 @@ impl RenderOnce for ThreadItem {
                             .min_w_0()
                             .flex_1()
                             .gap_1p5()
-                            .child(icon)
+                            .when(!branch_layout, |this| this.children(icon.take()))
                             .child(title_label),
                     )
                     .when(self.is_truncated && opaque_window, |this| {
@@ -484,7 +503,44 @@ impl RenderOnce for ThreadItem {
                         })
                     }),
             )
-            .when(has_metadata, |this| {
+            .when(branch_layout, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_1p5()
+                                .children(icon.take())
+                                .when_some(self.branch_user, |this, user| {
+                                    this.child(
+                                        Label::new(user)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    )
+                                })
+                                .when_some(self.branch_issue, |this, issue| {
+                                    this.child(
+                                        Label::new(issue)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                Label::new(timestamp.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        ),
+                )
+            })
+            .when(has_metadata && !branch_layout, |this| {
                 this.child(
                     h_flex()
                         .gap_1p5()

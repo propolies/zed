@@ -3,9 +3,7 @@ use agent_ui::{Agent, AgentInitialContent, AgentPanel, AgentThreadSource, Create
 use anyhow::{Context as _, Result, bail};
 use context_server::{ContextServerId, protocol::InitializedContextServerProtocol, types};
 use editor::Editor;
-use gpui::{
-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, WeakEntity,
-};
+use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, WeakEntity};
 use project::context_server_store::{
     ContextServerConfiguration, ContextServerStatus, ContextServerStore,
 };
@@ -14,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use ui::prelude::*;
 use util::ResultExt;
-use workspace::Workspace;
+use workspace::{Toast, Workspace, notifications::NotificationId};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget};
 
 #[derive(Clone, Deserialize)]
@@ -49,7 +47,6 @@ pub(super) struct TaskPopover {
     busy: bool,
     sign_in_requested: bool,
     error: Option<String>,
-    task: Option<Task<()>>,
     _subscription: Subscription,
     _branch_subscription: Subscription,
 }
@@ -108,7 +105,6 @@ impl TaskPopover {
             busy: false,
             sign_in_requested: false,
             error: None,
-            task: None,
             _subscription: subscription,
             _branch_subscription: branch_subscription,
         };
@@ -234,9 +230,10 @@ impl TaskPopover {
             }
         };
         let notes = self.notes.read(cx).text(cx);
+        let task_identifier = identifier.clone();
         self.busy = true;
         self.error = None;
-        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let result: Result<()> = async {
                 let mut issue: Issue = serde_json::from_value(
                     call(&client, "get_issue", json!({"id": identifier})).await?,
@@ -296,10 +293,10 @@ impl TaskPopover {
                         };
                         let title: SharedString =
                             format!("{}: {}", issue.identifier(), issue.title).into();
-                        let thread_id = panel.create_thread_with_options(
+                        panel.create_thread_with_options(
                             CreateThreadOptions {
-                                title: Some(title.clone()),
-                                agent: Some(agent.clone()),
+                                title: Some(title),
+                                agent: Some(agent),
                                 initial_content: Some(AgentInitialContent::ContentBlock {
                                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
                                         issue_prompt(&issue, plan, &notes),
@@ -312,46 +309,28 @@ impl TaskPopover {
                             window,
                             cx,
                         );
-                        panel.load_agent_thread(
-                            agent,
-                            thread_id,
-                            None,
-                            Some(title),
-                            true,
-                            AgentThreadSource::Sidebar,
-                            window,
-                            cx,
-                        );
                     });
-                    workspace.focus_panel::<AgentPanel>(window, cx);
                     Ok(())
                 })??;
-                let multi_workspace = task_workspace.read_with(cx, |workspace, _| {
-                    workspace
-                        .multi_workspace()
-                        .and_then(|multi_workspace| multi_workspace.upgrade())
-                });
-                if let Some(multi_workspace) = multi_workspace {
-                    cx.update(|window, cx| {
-                        multi_workspace.update(cx, |multi_workspace, cx| {
-                            multi_workspace.activate(task_workspace.clone(), None, window, cx);
-                        })
-                    })?;
-                }
                 Ok(())
             }
             .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok(()) => cx.emit(DismissEvent),
-                    Err(error) => this.error = Some(format!("{error:#}")),
-                }
-                cx.notify();
-            })
-            .log_err();
-        }));
-        cx.notify();
+            if let Err(error) = result {
+                log::error!("Failed to start Linear task {task_identifier}: {error:#}");
+                let notification_workspace = workspace.read_with(cx, |workspace, cx| {
+                    workspace.multi_workspace()
+                        .and_then(WeakEntity::upgrade)
+                        .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
+                }).unwrap_or(workspace);
+                notification_workspace.update_in(cx, |workspace, _, cx| {
+                    workspace.show_toast(Toast::new(
+                        NotificationId::named(format!("linear-task-{task_identifier}").into()),
+                        format!("Failed to start {task_identifier}: {error:#}"),
+                    ), cx);
+                }).log_err();
+            }
+        }).detach();
+        cx.emit(DismissEvent);
     }
 }
 

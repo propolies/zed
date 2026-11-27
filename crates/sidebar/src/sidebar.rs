@@ -874,6 +874,59 @@ fn apply_worktree_label_mode(
     worktrees
 }
 
+#[derive(Default)]
+struct ThreadBranchLabel {
+    title: SharedString,
+    user: Option<SharedString>,
+    issue: Option<SharedString>,
+}
+
+fn thread_branch_label(worktrees: &[ThreadItemWorktreeInfo]) -> Option<ThreadBranchLabel> {
+    let branch = worktrees.iter().find_map(|worktree| {
+        worktree
+            .branch_name
+            .as_ref()
+            .filter(|branch| !branch.is_empty())
+    })?;
+    let (name, user) = match branch.split_once('/') {
+        Some((user, name)) if !user.is_empty() && !name.is_empty() => {
+            (name, Some(user.to_string().into()))
+        }
+        _ => (branch.as_ref(), None),
+    };
+    let mut parts = name.splitn(3, '-');
+    let key = parts.next().unwrap_or_default();
+    let number = parts.next().unwrap_or_default();
+    let has_issue = key
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic())
+        && key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+        && !number.is_empty()
+        && number.chars().all(|character| character.is_ascii_digit());
+    let issue = has_issue.then(|| SharedString::from(format!("{key}-{number}")));
+    let description = if has_issue {
+        parts
+            .next()
+            .filter(|description| !description.is_empty())
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    let words = description
+        .split('-')
+        .filter(|word| !word.is_empty())
+        .join(" ");
+    let mut characters = words.chars();
+    let title = match characters.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), characters.as_str()).into(),
+        None => name.to_string().into(),
+    };
+    Some(ThreadBranchLabel { title, user, issue })
+}
+
 /// Shows a [`RemoteConnectionModal`] on the given workspace and establishes
 /// an SSH connection. Suitable for passing to
 /// [`MultiWorkspace::find_or_create_workspace`] as the `connect_remote`
@@ -2057,13 +2110,24 @@ impl Sidebar {
 
                 let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
                 for mut thread in threads {
-                    let mut worktree_matched = false;
+                    let mut worktree_matched;
                     {
                         let thread = Arc::make_mut(&mut thread);
-                        let title = thread.metadata.display_title();
-                        if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
+                        let label = thread_branch_label(&thread.worktrees).unwrap_or_else(|| {
+                            ThreadBranchLabel {
+                                title: thread.metadata.display_title(),
+                                ..Default::default()
+                            }
+                        });
+                        if let Some(positions) = fuzzy_match_positions(&query, label.title.as_ref())
+                        {
                             thread.highlight_positions = positions;
                         }
+                        worktree_matched = label
+                            .user
+                            .iter()
+                            .chain(label.issue.iter())
+                            .any(|label| fuzzy_match_positions(&query, label).is_some());
                         for worktree in &mut thread.worktrees {
                             let Some(name) = worktree.worktree_name.as_ref() else {
                                 continue;
@@ -6554,7 +6618,16 @@ impl Sidebar {
     ) -> AnyElement {
         let has_notification = self.contents.is_thread_notified(&thread.metadata.thread_id);
 
-        let title: SharedString = thread.metadata.display_title();
+        let branch_label = thread_branch_label(&thread.worktrees);
+        let has_branch = branch_label.is_some();
+        let ThreadBranchLabel {
+            title,
+            user: branch_user,
+            issue: branch_issue,
+        } = branch_label.unwrap_or_else(|| ThreadBranchLabel {
+            title: thread.metadata.display_title(),
+            ..Default::default()
+        });
         let metadata = thread.metadata.clone();
         let thread_workspace = thread.workspace.clone();
 
@@ -6606,6 +6679,7 @@ impl Sidebar {
                 .contains(&thread.metadata.thread_id);
 
         let thread_item = ThreadItem::new(id, title.clone())
+            .branch_layout(branch_user, branch_issue)
             .base_bg(sidebar_bg)
             .icon(icon)
             .when(is_draft, |this| {
@@ -6618,7 +6692,7 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .highlight_positions(thread.highlight_positions.to_vec())
-            .title_generating(title_generating)
+            .title_generating(title_generating && !has_branch)
             .notified(has_notification)
             .when(thread.diff_stats.lines_added > 0, |this| {
                 this.added(thread.diff_stats.lines_added as usize)
@@ -6657,7 +6731,7 @@ impl Sidebar {
                         }
                     })
                     .on_click({
-                        let title = title.clone();
+                        let title = thread.metadata.display_title();
                         cx.listener(move |this, _, window, cx| {
                             this.start_renaming_entry(
                                 ix,
@@ -6795,7 +6869,7 @@ impl Sidebar {
             .menu({
                 let thread_id = thread.metadata.thread_id;
                 let markdown_title = Some(thread.metadata.display_title());
-                let rename_title = title;
+                let rename_title = thread.metadata.display_title();
                 move |_window, cx| {
                     let session_id = session_id.clone();
                     let sidebar = sidebar.clone();
