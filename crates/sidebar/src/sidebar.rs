@@ -6608,6 +6608,57 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn continue_thread(
+        &mut self,
+        metadata: ThreadMetadata,
+        workspace: ThreadEntryWorkspace,
+        branches: Vec<(PathBuf, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = match workspace {
+            ThreadEntryWorkspace::Open(workspace) => workspace,
+            ThreadEntryWorkspace::Closed {
+                folder_paths,
+                project_group_key,
+            } => {
+                self.open_workspace_for_archive(
+                    folder_paths,
+                    project_group_key,
+                    window,
+                    cx,
+                    move |this, workspace, window, cx| {
+                        this.continue_thread(
+                            metadata,
+                            ThreadEntryWorkspace::Open(workspace),
+                            branches,
+                            window,
+                            cx,
+                        );
+                    },
+                );
+                return;
+            }
+        };
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+            });
+        }
+        let task_workspace = workspace.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                task_popover::TaskPopover::continue_thread(
+                    task_workspace,
+                    metadata,
+                    branches,
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -6678,7 +6729,7 @@ impl Sidebar {
                 .regenerating_titles
                 .contains(&thread.metadata.thread_id);
 
-        let thread_item = ThreadItem::new(id, title.clone())
+        let thread_item = ThreadItem::new(id, title)
             .branch_layout(branch_user, branch_issue)
             .base_bg(sidebar_bg)
             .icon(icon)
@@ -6715,33 +6766,38 @@ impl Sidebar {
                 this.is_truncated(false).title_slot(title_editor)
             })
             .when(is_hovered && !is_renaming, |this| {
-                let rename_button = IconButton::new(("rename-thread", ix), IconName::Pencil)
-                    .hover_background(button_hover_bg)
-                    .active_background(button_active_bg)
-                    .icon_size(IconSize::Small)
-                    .tooltip({
-                        let focus_handle = focus_handle.clone();
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                "Rename Thread",
-                                &RenameSelectedThread,
-                                &focus_handle,
-                                cx,
-                            )
-                        }
-                    })
-                    .on_click({
-                        let title = thread.metadata.display_title();
-                        cx.listener(move |this, _, window, cx| {
-                            this.start_renaming_entry(
-                                ix,
-                                RenameTarget::Thread(thread_id_for_actions),
-                                title.clone(),
-                                window,
-                                cx,
-                            );
-                        })
-                    });
+                let continue_button =
+                    IconButton::new(("continue-thread", ix), IconName::ArrowRight)
+                        .hover_background(button_hover_bg)
+                        .active_background(button_active_bg)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("Continue in a New Thread"))
+                        .on_click({
+                            let metadata = metadata.clone();
+                            let thread_workspace = thread_workspace.clone();
+                            let branches = thread
+                                .worktrees
+                                .iter()
+                                .filter_map(|worktree| {
+                                    worktree.branch_name.as_ref().map(|branch| {
+                                        (
+                                            PathBuf::from(worktree.full_path.as_ref()),
+                                            branch.to_string(),
+                                        )
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.continue_thread(
+                                    metadata.clone(),
+                                    thread_workspace.clone(),
+                                    branches.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                        });
 
                 let contextual_action: Option<AnyElement> = if can_request_stop {
                     Some(
@@ -6815,7 +6871,7 @@ impl Sidebar {
                 this.action_slot(
                     h_flex()
                         .gap_0p5()
-                        .child(rename_button)
+                        .child(continue_button)
                         .when_some(contextual_action, |this, action| this.child(action)),
                 )
             })

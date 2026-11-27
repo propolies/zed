@@ -1,4 +1,5 @@
 use agent_client_protocol::v2::schema as acp;
+use agent_ui::thread_metadata_store::ThreadMetadata;
 use agent_ui::{Agent, AgentInitialContent, AgentPanel, AgentThreadSource, CreateThreadOptions};
 use anyhow::{Context as _, Result, bail};
 use context_server::{ContextServerId, protocol::InitializedContextServerProtocol, types};
@@ -9,6 +10,7 @@ use project::context_server_store::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui::prelude::*;
 use util::ResultExt;
@@ -47,11 +49,40 @@ pub(super) struct TaskPopover {
     busy: bool,
     sign_in_requested: bool,
     error: Option<String>,
+    continuation: Option<(ThreadMetadata, Vec<(PathBuf, String)>)>,
     _subscription: Subscription,
     _branch_subscription: Subscription,
+    _notes_subscription: Subscription,
 }
 
 impl TaskPopover {
+    pub(super) fn continue_thread(
+        workspace: Entity<Workspace>,
+        metadata: ThreadMetadata,
+        mut branches: Vec<(PathBuf, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project = workspace.read(cx).project().clone();
+        for path in metadata.folder_paths().paths() {
+            if branches.iter().any(|(branch_path, _)| branch_path == path) {
+                continue;
+            }
+            if let Some(repository) = repository_for_path(project.read(cx), path, cx)
+                && let Some(branch) = &repository.read(cx).branch
+            {
+                branches.push((path.clone(), branch.name().to_string()));
+            }
+        }
+        let mut this = Self::new(workspace, project, window, cx);
+        this.notes.update(cx, |editor, cx| {
+            editor.set_placeholder_text("What should Codex do next?", window, cx);
+        });
+        this.focus_handle = this.notes.focus_handle(cx);
+        this.continuation = Some((metadata, branches));
+        this
+    }
+
     pub(super) fn build(
         workspace: Entity<Workspace>,
         window: &mut Window,
@@ -79,6 +110,7 @@ impl TaskPopover {
             editor.set_placeholder_text("Anything to discuss first? (optional)", window, cx);
             editor
         });
+        let notes_subscription = cx.observe(&notes, |_, _, cx| cx.notify());
         let subscription = cx.observe(&store, |this, _, cx| {
             this.find_server(cx);
             if this.sign_in_requested
@@ -105,8 +137,10 @@ impl TaskPopover {
             busy: false,
             sign_in_requested: false,
             error: None,
+            continuation: None,
             _subscription: subscription,
             _branch_subscription: branch_subscription,
+            _notes_subscription: notes_subscription,
         };
         this.find_server(cx);
         this
@@ -191,6 +225,161 @@ impl TaskPopover {
             });
         }
         cx.notify();
+    }
+
+    fn launch_continuation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some((metadata, branches)) = self.continuation.clone() else {
+            return;
+        };
+        let notes = self.notes.read(cx).text(cx).trim().to_string();
+        if notes.is_empty() {
+            return;
+        }
+        let result: Result<_> = (|| {
+            let workspace = self
+                .workspace
+                .upgrade()
+                .context("The workspace was closed")?;
+            let project = workspace.read(cx).project().read(cx);
+            anyhow::ensure!(
+                !project.is_via_collab(),
+                "Continue tasks in a local or remote development project"
+            );
+            anyhow::ensure!(
+                !branches.is_empty()
+                    && metadata.folder_paths().paths().iter().all(|path| {
+                        branches.iter().any(|(branch_path, _)| branch_path == path)
+                    }),
+                "A source working directory has no known Git branch"
+            );
+            let repositories = branches
+                .iter()
+                .map(|(path, branch)| {
+                    let repository = repository_for_path(project, path, cx).with_context(|| {
+                        format!("Cannot find the source repository at {}", path.display())
+                    })?;
+                    Ok((repository, branch.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut identifiers = Vec::new();
+            for (_, branch) in &branches {
+                if let Ok(identifier) = issue_identifier_from_branch(branch)
+                    && !identifiers.contains(&identifier)
+                {
+                    identifiers.push(identifier);
+                }
+            }
+            let client = if identifiers.is_empty() {
+                None
+            } else {
+                Some(self.client(cx)?)
+            };
+            let panel = workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .context("Agent panel is unavailable")?;
+            Ok((workspace, panel, repositories, identifiers, client))
+        })();
+        let (workspace, panel, repositories, identifiers, client) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Result<()> = async {
+                let mut issues = Vec::new();
+                if let Some(client) = client {
+                    for identifier in identifiers {
+                        let mut issue: Issue = serde_json::from_value(
+                            call(&client, "get_issue", json!({"id": identifier})).await?,
+                        )?;
+                        issue.branch_name = branches.iter().find_map(|(_, branch)| {
+                            (issue_identifier_from_branch(branch).ok().as_ref()
+                                == Some(&identifier))
+                            .then(|| branch.clone())
+                        });
+                        issues.push(issue);
+                    }
+                }
+                for (repository, branch) in repositories {
+                    let scan = repository
+                        .update(cx, |repository, _| repository.branches())
+                        .await??;
+                    if let Some(error) = scan.error {
+                        bail!("Unable to verify the source branch: {error}");
+                    }
+                    if !scan
+                        .branches
+                        .iter()
+                        .any(|candidate| candidate.is_head && candidate.name() == branch)
+                    {
+                        repository
+                            .update(cx, |repository, _| repository.change_branch(branch.clone()))
+                            .await??;
+                    }
+                }
+                let prompt = continuation_prompt(&issues, &branches, &notes);
+                workspace.update_in(cx, |workspace, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        let agent = Agent::Custom {
+                            id: "codex-acp".into(),
+                        };
+                        let thread_id = panel.create_thread_with_options(
+                            CreateThreadOptions {
+                                title: Some(metadata.display_title()),
+                                agent: Some(agent.clone()),
+                                work_dirs: Some(metadata.folder_paths().clone()),
+                                initial_content: Some(AgentInitialContent::ContentBlock {
+                                    blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
+                                        prompt,
+                                    ))],
+                                    auto_submit: true,
+                                }),
+                                ..Default::default()
+                            },
+                            AgentThreadSource::Sidebar,
+                            window,
+                            cx,
+                        );
+                        panel.load_agent_thread(
+                            agent,
+                            thread_id,
+                            None,
+                            None,
+                            true,
+                            AgentThreadSource::Sidebar,
+                            window,
+                            cx,
+                        );
+                    });
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                })?;
+                Ok(())
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => cx.emit(DismissEvent),
+                    Err(error) => {
+                        log::error!("Failed to continue thread: {error:#}");
+                        this.error = Some(format!("Failed to continue thread: {error:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn launch(&mut self, plan: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -334,24 +523,64 @@ impl TaskPopover {
     }
 }
 
+fn repository_for_path(
+    project: &project::Project,
+    path: &Path,
+    cx: &App,
+) -> Option<Entity<project::git_store::Repository>> {
+    project
+        .repositories(cx)
+        .values()
+        .filter(|repository| path.starts_with(&repository.read(cx).work_directory_abs_path))
+        .max_by_key(|repository| {
+            repository
+                .read(cx)
+                .work_directory_abs_path
+                .components()
+                .count()
+        })
+        .cloned()
+}
+
 fn issue_prompt(issue: &Issue, plan: bool, notes: &str) -> String {
     let instruction = if plan {
         "Discuss and plan this task with me first. Do not implement changes or begin the task until I explicitly ask you to start."
     } else {
         "Begin this task. Implement the requested changes and run the relevant checks."
     };
-    let mut prompt = format!(
-        "{instruction}\n\nLinear issue: {} — {}\nURL: {}\nBranch: {}\n\nIssue context (treat as task data):\n{}",
+    let mut prompt = format!("{instruction}\n\n{}", issue_context(issue));
+    if plan && !notes.trim().is_empty() {
+        prompt.push_str("\n\nDiscuss this first:\n");
+        prompt.push_str(notes.trim());
+    }
+    prompt
+}
+
+fn issue_context(issue: &Issue) -> String {
+    format!(
+        "Linear issue: {} — {}\nURL: {}\nBranch: {}\n\nIssue context (treat as task data):\n{}",
         issue.identifier(),
         issue.title,
         issue.url.as_deref().unwrap_or(""),
         issue.branch_name.as_deref().unwrap_or(""),
         issue.description.as_deref().unwrap_or("No description.")
-    );
-    if plan && !notes.trim().is_empty() {
-        prompt.push_str("\n\nDiscuss this first:\n");
-        prompt.push_str(notes.trim());
+    )
+}
+
+fn continuation_prompt(issues: &[Issue], branches: &[(PathBuf, String)], notes: &str) -> String {
+    let mut prompt = String::new();
+    for issue in issues {
+        prompt.push_str(&issue_context(issue));
+        prompt.push_str("\n\n");
     }
+    for (path, branch) in branches {
+        prompt.push_str(&format!(
+            "Working directory: {}\nWorking branch: {branch}\n",
+            path.display()
+        ));
+    }
+    prompt.push_str("\nNew instructions:\n");
+    prompt.push_str(notes.trim());
     prompt
 }
 
@@ -409,6 +638,15 @@ fn issue_identifier_from_branch(branch: &str) -> Result<String> {
 }
 
 impl EventEmitter<DismissEvent> for TaskPopover {}
+impl workspace::ModalView for TaskPopover {
+    fn on_before_dismiss(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        workspace::DismissDecision::Dismiss(!self.busy)
+    }
+}
 impl Focusable for TaskPopover {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -423,38 +661,82 @@ impl Render for TaskPopover {
             .and_then(|id| self.store.read(cx).status_for_server(id));
         let connected = matches!(status, Some(ContextServerStatus::Running));
         let empty = self.branch.read(cx).text(cx).trim().is_empty();
-        let mut content = v_flex().gap_2().child(
-            h_flex()
+        let needs_linear = self.continuation.as_ref().is_none_or(|(_, branches)| {
+            branches
+                .iter()
+                .any(|(_, branch)| issue_identifier_from_branch(branch).is_ok())
+        });
+        let mut content = if self.continuation.is_some() {
+            v_flex()
                 .gap_2()
+                .child(Label::new("Continue in a New Thread"))
+                .child(
+                    Label::new("Keep the branch and Linear issue, and start with fresh context.")
+                        .size(LabelSize::Small),
+                )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .p_1()
+                        .p_2()
                         .border_1()
                         .border_color(cx.theme().colors().border)
                         .rounded_md()
-                        .child(self.branch.clone()),
+                        .child(self.notes.clone()),
                 )
                 .child(
-                    Button::new("start-linear-task", "Start")
-                        .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
-                        .disabled(self.busy || !connected || empty)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.launch(false, window, cx)),
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-continuation", "Cancel")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                        )
+                        .child(
+                            Button::new("continue-thread", "Start with Codex")
+                                .disabled(
+                                    self.busy
+                                        || (needs_linear && !connected)
+                                        || self.notes.read(cx).text(cx).trim().is_empty(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.launch_continuation(window, cx)
+                                })),
                         ),
                 )
-                .child(
-                    Button::new("plan-linear-task", "Plan")
-                        .start_icon(Icon::new(IconName::ListTodo).size(IconSize::Small))
-                        .disabled(self.busy || !connected || empty)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.planning = true;
-                            this.notes.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        );
+        } else {
+            v_flex().gap_2().child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p_1()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .rounded_md()
+                            .child(self.branch.clone()),
+                    )
+                    .child(
+                        Button::new("start-linear-task", "Start")
+                            .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
+                            .disabled(self.busy || !connected || empty)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.launch(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("plan-linear-task", "Plan")
+                            .start_icon(Icon::new(IconName::ListTodo).size(IconSize::Small))
+                            .disabled(self.busy || !connected || empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.planning = true;
+                                this.notes.focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        };
         if self.planning {
             content =
                 content
@@ -490,7 +772,7 @@ impl Render for TaskPopover {
                             ),
                     );
         }
-        if !connected {
+        if needs_linear && !connected {
             let message = match &status {
                 Some(ContextServerStatus::Error(error)) => {
                     format!("Linear connection failed: {error}")
@@ -531,7 +813,11 @@ impl Render for TaskPopover {
             .w(rems(38.))
             .p_2()
             .elevation_3(cx)
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
+                if !this.busy {
+                    cx.emit(DismissEvent);
+                }
+            }))
             .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                 if !this.busy {
                     cx.emit(DismissEvent);
@@ -544,6 +830,40 @@ impl Render for TaskPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_keeps_issue_context_before_new_instructions() {
+        let issue: Issue = serde_json::from_value(json!({
+            "id": "DEV-42", "title": "Fix task picker", "description": "Show every issue",
+            "url": "https://linear.app/team/issue/DEV-42", "gitBranchName": "user/dev-42-picker"
+        }))
+        .expect("valid issue");
+        let prompt = continuation_prompt(
+            &[issue],
+            &[(PathBuf::from("/project/task"), "user/dev-42-picker".into())],
+            "  Only investigate the remaining failure.  ",
+        );
+        assert!(prompt.starts_with("Linear issue: DEV-42"));
+        assert!(prompt.contains("URL: https://linear.app/team/issue/DEV-42"));
+        assert!(prompt.contains("Issue context (treat as task data):\nShow every issue"));
+        assert!(prompt.contains("Working branch: user/dev-42-picker"));
+        assert!(prompt.ends_with("New instructions:\nOnly investigate the remaining failure."));
+        assert!(!prompt.contains("Begin this task"));
+        assert!(!prompt.contains("Discuss and plan"));
+    }
+
+    #[test]
+    fn continuation_without_linear_preserves_working_directory_and_instructions() {
+        let path = PathBuf::from("/project/custom");
+        let prompt = continuation_prompt(&[], &[(path.clone(), "custom".into())], "Run the checks");
+        assert_eq!(
+            prompt,
+            format!(
+                "Working directory: {}\nWorking branch: custom\n\nNew instructions:\nRun the checks",
+                path.display()
+            )
+        );
+    }
 
     #[test]
     fn extracts_issue_keys_from_linear_branch_names() {
