@@ -15739,6 +15739,54 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_commit_and_push_shortcut_preserves_draft_and_queues_while_busy(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let composer = message_editor(&conversation, cx);
+        composer.update_in(cx, |editor, window, cx| {
+            editor.set_text("Keep this unfinished draft", window, cx)
+        });
+        let thread_view = active_thread(&conversation, cx);
+        thread_view.update_in(cx, |view, window, cx| view.send_commit_and_push(window, cx));
+        cx.run_until_parked();
+        let expected = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+            "commit and push all the changes we have on this branch",
+        ))];
+        thread_view.read_with(cx, |view, cx| {
+            let thread = view.thread.read(cx);
+            let message = thread
+                .entries()
+                .iter()
+                .find_map(|entry| entry.user_message())
+                .expect("shortcut message sent");
+            assert_eq!(message.content.source_blocks(), expected.as_slice());
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            "Keep this unfinished draft"
+        );
+        thread_view.update_in(cx, |view, window, cx| view.send_commit_and_push(window, cx));
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert_eq!(
+                view.message_queue.first().expect("queued shortcut").content,
+                expected
+            );
+        });
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            "Keep this unfinished draft"
+        );
+    }
+
+    #[gpui::test]
     async fn test_message_doesnt_send_if_empty(cx: &mut TestAppContext) {
         init_test(cx);
 

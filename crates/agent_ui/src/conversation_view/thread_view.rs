@@ -2219,6 +2219,38 @@ impl ThreadView {
         }
     }
 
+    pub(super) fn send_commit_and_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_loading_contents || self.is_subagent() {
+            return;
+        }
+        let message_editor = cx.new(|cx| {
+            let mut editor = MessageEditor::new(
+                self.workspace.clone(),
+                self.project.clone(),
+                None,
+                self.session_capabilities.clone(),
+                self.agent_id.clone(),
+                "",
+                EditorMode::AutoHeight {
+                    min_lines: 1,
+                    max_lines: Some(1),
+                },
+                window,
+                cx,
+            );
+            editor.set_message(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "commit and push all the changes we have on this branch",
+                ))],
+                window,
+                cx,
+            );
+            editor
+        });
+        cx.emit(AcpThreadViewEvent::Interacted);
+        self.queue_message(message_editor, window, cx);
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
@@ -5741,7 +5773,17 @@ impl ThreadView {
                                         None => this
                                             .children(self.render_fast_mode_control(cx))
                                             .children(self.render_thinking_control(cx)),
-                                    }),
+                                    })
+                                    .child(
+                                        Button::new("commit-and-push", "Commit & Push")
+                                            .label_size(LabelSize::Small)
+                                            .start_icon(Icon::new(IconName::GitCommit).size(IconSize::Small))
+                                            .disabled(self.is_loading_contents)
+                                            .tooltip(Tooltip::text("Send: commit and push all the changes we have on this branch"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_commit_and_push(window, cx);
+                                            })),
+                                    ),
                             )
                             .child(
                                 h_flex()
