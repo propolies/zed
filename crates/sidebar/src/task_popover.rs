@@ -38,6 +38,13 @@ impl Issue {
     }
 }
 
+#[derive(Clone)]
+struct ThreadContinuation {
+    metadata: ThreadMetadata,
+    branches: Vec<(PathBuf, String)>,
+    sidebar: WeakEntity<super::Sidebar>,
+}
+
 pub(super) struct TaskPopover {
     workspace: WeakEntity<Workspace>,
     store: Entity<ContextServerStore>,
@@ -49,7 +56,7 @@ pub(super) struct TaskPopover {
     busy: bool,
     sign_in_requested: bool,
     error: Option<String>,
-    continuation: Option<(ThreadMetadata, Vec<(PathBuf, String)>)>,
+    continuation: Option<ThreadContinuation>,
     _subscription: Subscription,
     _branch_subscription: Subscription,
     _notes_subscription: Subscription,
@@ -61,6 +68,8 @@ impl TaskPopover {
         project: Entity<project::Project>,
         metadata: ThreadMetadata,
         mut branches: Vec<(PathBuf, String)>,
+        sidebar: WeakEntity<super::Sidebar>,
+        prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -77,9 +86,14 @@ impl TaskPopover {
         let mut this = Self::new(workspace, project, window, cx);
         this.notes.update(cx, |editor, cx| {
             editor.set_placeholder_text("What should Codex do next?", window, cx);
+            editor.set_text(prompt, window, cx);
         });
         this.focus_handle = this.notes.focus_handle(cx);
-        this.continuation = Some((metadata, branches));
+        this.continuation = Some(ThreadContinuation {
+            metadata,
+            branches,
+            sidebar,
+        });
         this
     }
 
@@ -231,7 +245,12 @@ impl TaskPopover {
         if self.busy {
             return;
         }
-        let Some((metadata, branches)) = self.continuation.clone() else {
+        let Some(ThreadContinuation {
+            metadata,
+            branches,
+            sidebar,
+        }) = self.continuation.clone()
+        else {
             return;
         };
         let notes = self.notes.read(cx).text(cx).trim().to_string();
@@ -239,6 +258,7 @@ impl TaskPopover {
             return;
         }
         let result: Result<_> = (|| {
+            let sidebar = sidebar.upgrade().context("The sidebar was closed")?;
             let workspace = self
                 .workspace
                 .upgrade()
@@ -281,9 +301,9 @@ impl TaskPopover {
                 .read(cx)
                 .panel::<AgentPanel>(cx)
                 .context("Agent panel is unavailable")?;
-            Ok((workspace, panel, repositories, identifiers, client))
+            Ok((workspace, panel, repositories, identifiers, client, sidebar))
         })();
-        let (workspace, panel, repositories, identifiers, client) = match result {
+        let (workspace, panel, repositories, identifiers, client, sidebar) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
@@ -291,10 +311,23 @@ impl TaskPopover {
                 return;
             }
         };
+        let thread_id = metadata.thread_id;
+        if !sidebar.update(cx, |sidebar, cx| {
+            if !sidebar.continuing_threads.insert(thread_id) {
+                return false;
+            }
+            sidebar
+                .continuation_prompts
+                .insert(thread_id, notes.clone());
+            cx.notify();
+            true
+        }) {
+            return;
+        }
         self.busy = true;
         self.error = None;
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let result: Result<()> = async {
                 let mut issues = Vec::new();
                 if let Some(client) = client {
@@ -317,6 +350,10 @@ impl TaskPopover {
                     if let Some(error) = scan.error {
                         bail!("Unable to verify the source branch: {error}");
                     }
+                    anyhow::ensure!(
+                        scan.branches.iter().any(|candidate| !candidate.is_remote() && candidate.name() == branch),
+                        "The source branch '{branch}' no longer exists"
+                    );
                     if !scan
                         .branches
                         .iter()
@@ -328,15 +365,14 @@ impl TaskPopover {
                     }
                 }
                 let prompt = continuation_prompt(&issues, &branches, &notes);
-                workspace.update_in(cx, |workspace, window, cx| {
-                    panel.update(cx, |panel, cx| {
+                panel.update_in(cx, |panel, window, cx| {
                         let agent = Agent::Custom {
                             id: "codex-acp".into(),
                         };
-                        let thread_id = panel.create_thread_with_options(
+                        panel.create_thread_with_options(
                             CreateThreadOptions {
                                 title: Some(metadata.display_title()),
-                                agent: Some(agent.clone()),
+                                agent: Some(agent),
                                 work_dirs: Some(metadata.folder_paths().clone()),
                                 initial_content: Some(AgentInitialContent::ContentBlock {
                                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
@@ -350,36 +386,29 @@ impl TaskPopover {
                             window,
                             cx,
                         );
-                        panel.load_agent_thread(
-                            agent,
-                            thread_id,
-                            None,
-                            None,
-                            true,
-                            AgentThreadSource::Sidebar,
-                            window,
-                            cx,
-                        );
-                    });
-                    workspace.focus_panel::<AgentPanel>(window, cx);
                 })?;
                 Ok(())
             }
             .await;
-            this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok(()) => cx.emit(DismissEvent),
-                    Err(error) => {
-                        log::error!("Failed to continue thread: {error:#}");
-                        this.error = Some(format!("Failed to continue thread: {error:#}"));
-                        cx.notify();
-                    }
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.continuing_threads.remove(&thread_id);
+                if result.is_ok() {
+                    sidebar.continuation_prompts.remove(&thread_id);
                 }
-            })
-            .log_err();
+                cx.notify();
+            });
+            if let Err(error) = result {
+                log::error!("Failed to continue thread: {error:#}");
+                workspace.update_in(cx, |workspace, _, cx| {
+                    workspace.show_toast(Toast::new(
+                        NotificationId::named(format!("continue-thread-{}", thread_id.to_key_string()).into()),
+                        format!("Failed to continue thread: {error:#}. Your prompt is saved; click Continue to retry."),
+                    ), cx);
+                }).log_err();
+            }
         })
         .detach();
+        cx.emit(DismissEvent);
     }
 
     fn launch(&mut self, plan: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -644,7 +673,7 @@ impl workspace::ModalView for TaskPopover {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> workspace::DismissDecision {
-        workspace::DismissDecision::Dismiss(!self.busy)
+        workspace::DismissDecision::Dismiss(self.continuation.is_some() || !self.busy)
     }
 }
 impl Focusable for TaskPopover {
@@ -661,8 +690,9 @@ impl Render for TaskPopover {
             .and_then(|id| self.store.read(cx).status_for_server(id));
         let connected = matches!(status, Some(ContextServerStatus::Running));
         let empty = self.branch.read(cx).text(cx).trim().is_empty();
-        let needs_linear = self.continuation.as_ref().is_none_or(|(_, branches)| {
-            branches
+        let needs_linear = self.continuation.as_ref().is_none_or(|continuation| {
+            continuation
+                .branches
                 .iter()
                 .any(|(_, branch)| issue_identifier_from_branch(branch).is_ok())
         });
@@ -830,6 +860,125 @@ impl Render for TaskPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn continuation_runs_in_background_and_preserves_user_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let project =
+            crate::sidebar_tests::init_test_project_with_agent_panel("/my-project", cx).await;
+        let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+        fs.as_fake()
+            .insert_tree("/my-project/.git", json!({}))
+            .await;
+        fs.as_fake()
+            .set_branch_name(Path::new("/my-project/.git"), Some("main"));
+        fs.as_fake()
+            .insert_branches(Path::new("/my-project/.git"), &["main"]);
+        cx.run_until_parked();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let (sidebar, panel) =
+            crate::sidebar_tests::setup_sidebar_with_agent_panel(&multi_workspace, cx);
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let metadata = cx.update(|_, cx| ThreadMetadata {
+            thread_id: agent_ui::ThreadId::new(),
+            session_id: None,
+            agent_id: agent::ZED_AGENT_ID.clone(),
+            title: Some("Source task".into()),
+            title_override: None,
+            updated_at: chrono::Utc::now(),
+            created_at: None,
+            interacted_at: None,
+            worktree_paths: project.read(cx).worktree_paths(cx),
+            remote_connection: None,
+            archived: false,
+        });
+        let thread_id = metadata.thread_id;
+        let active_thread = panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let task_workspace = cx.entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                TaskPopover::continue_thread(
+                    task_workspace,
+                    project.clone(),
+                    metadata.clone(),
+                    vec![(PathBuf::from("/my-project"), "missing-branch".into())],
+                    sidebar.downgrade(),
+                    "Check the remaining failure".into(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let dialog = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<TaskPopover>(cx).expect("dialog")
+        });
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog.launch_continuation(window, cx)
+        });
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<TaskPopover>(cx).is_none())
+        });
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(sidebar.continuing_threads.contains(&thread_id))
+        });
+        drop(dialog);
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(!sidebar.continuing_threads.contains(&thread_id));
+            assert_eq!(
+                sidebar
+                    .continuation_prompts
+                    .get(&thread_id)
+                    .map(String::as_str),
+                Some("Check the remaining failure")
+            );
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+            active_thread
+        );
+        let retained_threads = panel.read_with(cx, |panel, _| panel.retained_threads().len());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let task_workspace = cx.entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                TaskPopover::continue_thread(
+                    task_workspace,
+                    project.clone(),
+                    metadata,
+                    vec![(PathBuf::from("/my-project"), "main".into())],
+                    sidebar.downgrade(),
+                    "Check the remaining failure".into(),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let dialog = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<TaskPopover>(cx)
+                .expect("retry dialog")
+        });
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog.launch_continuation(window, cx)
+        });
+        drop(dialog);
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, _| {
+            assert!(!sidebar.continuing_threads.contains(&thread_id));
+            assert!(!sidebar.continuation_prompts.contains_key(&thread_id));
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.retained_threads().len(), retained_threads + 1);
+            assert_eq!(panel.active_thread_id(cx), active_thread);
+        });
+    }
 
     #[test]
     fn continuation_keeps_issue_context_before_new_instructions() {

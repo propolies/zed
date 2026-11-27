@@ -3315,7 +3315,7 @@ async fn test_selection_clamps_after_entry_removal(cx: &mut TestAppContext) {
     );
 }
 
-async fn init_test_project_with_agent_panel(
+pub(super) async fn init_test_project_with_agent_panel(
     worktree_path: &str,
     cx: &mut TestAppContext,
 ) -> Entity<project::Project> {
@@ -3347,7 +3347,7 @@ fn add_agent_panel(
     })
 }
 
-fn setup_sidebar_with_agent_panel(
+pub(super) fn setup_sidebar_with_agent_panel(
     multi_workspace: &Entity<MultiWorkspace>,
     cx: &mut gpui::VisualTestContext,
 ) -> (Entity<Sidebar>, Entity<AgentPanel>) {
@@ -7110,6 +7110,7 @@ async fn test_continue_thread_opens_context_dialog(cx: &mut TestAppContext) {
             .expect("source thread")
             .clone()
     });
+    let thread_id = metadata.thread_id;
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.continue_thread(
             metadata,
@@ -7143,6 +7144,20 @@ async fn test_continue_thread_opens_context_dialog(cx: &mut TestAppContext) {
                 .is_some()
         );
     });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.continuing_threads.insert(thread_id);
+        sidebar.hovered_thread_index = None;
+        cx.notify();
+    });
+    cx.draw(
+        point(px(0.), px(0.)),
+        gpui::size(px(400.), px(400.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    let loader = cx
+        .debug_bounds("continuing-thread")
+        .expect("loader remains visible without hover");
+    assert!(loader.left() > px(200.), "loader belongs at the far right");
 }
 
 #[gpui::test]

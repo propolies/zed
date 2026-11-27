@@ -997,6 +997,8 @@ pub struct Sidebar {
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
     regenerating_titles: HashSet<ThreadId>,
+    continuing_threads: HashSet<ThreadId>,
+    continuation_prompts: HashMap<ThreadId, String>,
     /// Starting a rename must seed the current title into the title editor,
     /// so this prevents that BufferEdited event from being interpreted as user input.
     suppress_next_rename_edit: bool,
@@ -1160,6 +1162,8 @@ impl Sidebar {
             hovered_thread_index: None,
             rename_target: None,
             regenerating_titles: HashSet::new(),
+            continuing_threads: HashSet::new(),
+            continuation_prompts: HashMap::new(),
             suppress_next_rename_edit: false,
 
             thread_last_accessed: HashMap::new(),
@@ -6616,6 +6620,9 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.continuing_threads.contains(&metadata.thread_id) {
+            return;
+        }
         let workspace = match workspace {
             ThreadEntryWorkspace::Open(workspace) => workspace,
             ThreadEntryWorkspace::Closed {
@@ -6646,6 +6653,12 @@ impl Sidebar {
             });
         }
         let task_workspace = workspace.clone();
+        let sidebar = cx.weak_entity();
+        let prompt = self
+            .continuation_prompts
+            .get(&metadata.thread_id)
+            .cloned()
+            .unwrap_or_default();
         workspace.update(cx, |workspace, cx| {
             let project = workspace.project().clone();
             workspace.toggle_modal(window, cx, move |window, cx| {
@@ -6654,6 +6667,8 @@ impl Sidebar {
                     project,
                     metadata,
                     branches,
+                    sidebar,
+                    prompt,
                     window,
                     cx,
                 )
@@ -6685,6 +6700,7 @@ impl Sidebar {
         let thread_workspace = thread.workspace.clone();
 
         let is_hovered = self.hovered_thread_index == Some(ix);
+        let is_continuing = self.continuing_threads.contains(&thread.metadata.thread_id);
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
@@ -6756,6 +6772,19 @@ impl Sidebar {
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
+            .when(is_continuing, |this| {
+                this.trailing_slot(
+                    div()
+                        .id(("continuing-thread", ix))
+                        .debug_selector(|| "continuing-thread".to_string())
+                        .tooltip(Tooltip::text("Starting a New Codex Thread"))
+                        .child(
+                            Icon::new(IconName::LoadCircle)
+                                .size(IconSize::Small)
+                                .with_rotate_animation(2),
+                        ),
+                )
+            })
             .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
                 if *is_hovered {
                     this.hovered_thread_index = Some(ix);
@@ -6873,8 +6902,8 @@ impl Sidebar {
                 this.action_slot(
                     h_flex()
                         .gap_0p5()
-                        .child(continue_button)
-                        .when_some(contextual_action, |this, action| this.child(action)),
+                        .when_some(contextual_action, |this, action| this.child(action))
+                        .when(!is_continuing, |this| this.child(continue_button)),
                 )
             })
             .on_click({

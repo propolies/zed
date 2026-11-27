@@ -66,6 +66,7 @@ pub struct ThreadItem {
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
+    trailing_slot: Option<AnyElement>,
     base_bg: Option<Hsla>,
 }
 
@@ -103,6 +104,7 @@ impl ThreadItem {
             on_click: None,
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
+            trailing_slot: None,
             base_bg: None,
         }
     }
@@ -250,6 +252,11 @@ impl ThreadItem {
 
     pub fn action_slot(mut self, element: impl IntoElement) -> Self {
         self.action_slot = Some(element.into_any_element());
+        self
+    }
+
+    pub fn trailing_slot(mut self, element: impl IntoElement) -> Self {
+        self.trailing_slot = Some(element.into_any_element());
         self
     }
 
@@ -501,7 +508,8 @@ impl RenderOnce for ThreadItem {
                                     ),
                             )
                         })
-                    }),
+                    })
+                    .when_some(self.trailing_slot, |this, slot| this.child(slot)),
             )
             .when(branch_layout, |this| {
                 this.child(
