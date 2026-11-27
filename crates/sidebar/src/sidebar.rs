@@ -6647,9 +6647,11 @@ impl Sidebar {
         }
         let task_workspace = workspace.clone();
         workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().clone();
             workspace.toggle_modal(window, cx, move |window, cx| {
                 task_popover::TaskPopover::continue_thread(
                     task_workspace,
+                    project,
                     metadata,
                     branches,
                     window,

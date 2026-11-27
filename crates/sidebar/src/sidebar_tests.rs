@@ -7086,6 +7086,66 @@ async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_continue_thread_opens_context_dialog(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let session_id = acp::SessionId::new("source-thread");
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Source task".into()),
+        Utc::now(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let metadata = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&session_id)
+            .expect("source thread")
+            .clone()
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.continue_thread(
+            metadata,
+            ThreadEntryWorkspace::Open(workspace.clone()),
+            Vec::new(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let dialog = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_modal::<task_popover::TaskPopover>(cx)
+            .expect("continuation dialog")
+    });
+    dialog.update_in(cx, |dialog, window, cx| {
+        assert!(dialog.focus_handle(cx).is_focused(window));
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .active_modal::<task_popover::TaskPopover>(cx)
+                .is_none()
+        );
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry_by_session(&session_id)
+                .is_some()
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =

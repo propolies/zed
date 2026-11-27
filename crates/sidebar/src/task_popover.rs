@@ -58,12 +58,12 @@ pub(super) struct TaskPopover {
 impl TaskPopover {
     pub(super) fn continue_thread(
         workspace: Entity<Workspace>,
+        project: Entity<project::Project>,
         metadata: ThreadMetadata,
         mut branches: Vec<(PathBuf, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let project = workspace.read(cx).project().clone();
         for path in metadata.folder_paths().paths() {
             if branches.iter().any(|(branch_path, _)| branch_path == path) {
                 continue;
