@@ -1083,22 +1083,22 @@ scratch = { path = "tooling/corgi/patches/scratch" }
 split-debuginfo = "unpacked"
 incremental = true
 codegen-units = 16
-debug = "limited"
+debug = 0
 
 # mirror configuration for crates compiled for the build platform
 # (without this cargo will compile ~400 crates twice)
 [profile.dev.build-override]
 codegen-units = 16
 split-debuginfo = "unpacked"
-debug = "limited"
+debug = 0
 
 # "debug" is a reserved profile name.
 [profile.dbg]
 inherits = "dev"
-debug = "full"
+debug = 0
 
 [profile.dbg.build-override]
-debug = "full"
+debug = 0
 
 [profile.dev.package]
 # proc-macros start
@@ -1162,7 +1162,7 @@ ui_input = { codegen-units = 1 }
 zed_actions = { codegen-units = 1 }
 
 [profile.release]
-debug = "limited"
+debug = 0
 lto = "thin"
 codegen-units = 1
 
@@ -1171,7 +1171,7 @@ zed = { codegen-units = 16 }
 
 [profile.release-fast]
 inherits = "release"
-debug = "full"
+debug = 0
 lto = false
 codegen-units = 16
 
