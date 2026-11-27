@@ -6799,6 +6799,7 @@ impl Sidebar {
             .when(is_hovered && !is_renaming, |this| {
                 let continue_button =
                     IconButton::new(("continue-thread", ix), IconName::ArrowRight)
+                        .width(rems(2.))
                         .hover_background(button_hover_bg)
                         .active_background(button_active_bg)
                         .icon_size(IconSize::Small)

@@ -597,7 +597,9 @@ fn issue_context(issue: &Issue) -> String {
 }
 
 fn continuation_prompt(issues: &[Issue], branches: &[(PathBuf, String)], notes: &str) -> String {
-    let mut prompt = String::new();
+    let mut prompt = String::from(
+        "This is a continuation of the issue, some work on this issue might already have been done.\n\n",
+    );
     for issue in issues {
         prompt.push_str(&issue_context(issue));
         prompt.push_str("\n\n");
@@ -840,6 +842,16 @@ impl Render for TaskPopover {
         }
         v_flex()
             .key_context("LinearTaskPopover")
+            .when(self.continuation.is_some(), |this| {
+                this.capture_action(cx.listener(
+                    |this, _: &editor::actions::Newline, window, cx| {
+                        this.launch_continuation(window, cx);
+                    },
+                ))
+                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                    this.launch_continuation(window, cx);
+                }))
+            })
             .w(rems(38.))
             .p_2()
             .elevation_3(cx)
@@ -965,8 +977,10 @@ mod tests {
                 .active_modal::<TaskPopover>(cx)
                 .expect("retry dialog")
         });
-        dialog.update_in(cx, |dialog, window, cx| {
-            dialog.launch_continuation(window, cx)
+        cx.run_until_parked();
+        cx.dispatch_action(editor::actions::Newline);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<TaskPopover>(cx).is_none());
         });
         drop(dialog);
         cx.run_until_parked();
@@ -992,7 +1006,7 @@ mod tests {
             &[(PathBuf::from("/project/task"), "user/dev-42-picker".into())],
             "  Only investigate the remaining failure.  ",
         );
-        assert!(prompt.starts_with("Linear issue: DEV-42"));
+        assert!(prompt.starts_with("This is a continuation of the issue, some work on this issue might already have been done.\n\nLinear issue: DEV-42"));
         assert!(prompt.contains("URL: https://linear.app/team/issue/DEV-42"));
         assert!(prompt.contains("Issue context (treat as task data):\nShow every issue"));
         assert!(prompt.contains("Working branch: user/dev-42-picker"));
@@ -1008,7 +1022,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "Working directory: {}\nWorking branch: custom\n\nNew instructions:\nRun the checks",
+                "This is a continuation of the issue, some work on this issue might already have been done.\n\nWorking directory: {}\nWorking branch: custom\n\nNew instructions:\nRun the checks",
                 path.display()
             )
         );
