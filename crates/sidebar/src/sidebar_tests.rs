@@ -1593,7 +1593,7 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
                     .bounds_for_item(1)
                     .expect("rendered thread")
             });
-            for selector in ["ICON-Pencil", "ICON-Archive"] {
+            for selector in ["ICON-ArrowRight", "ICON-Archive"] {
                 assert_sidebar_action_hover(selector, thread_bounds, cx);
             }
         }
@@ -7082,6 +7082,117 @@ async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestApp
             "Terminal A should remain active after the click, got {:?}",
             sidebar.active_entry,
         );
+    });
+}
+
+#[gpui::test]
+async fn test_branch_grouping_and_archive_all_ignore_search_filter(cx: &mut TestAppContext) {
+    let (project, fs) = init_test_project_with_git("/project", cx).await;
+    fs.as_fake().set_branch_name(
+        Path::new("/project/.git"),
+        Some("user/fas-42-group-threads"),
+    );
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    for (session, title, age) in [
+        ("new", "Newest task", 0),
+        ("middle", "Middle task", 1),
+        ("old", "Oldest task", 2),
+    ] {
+        save_thread_metadata(
+            acp::SessionId::new(session),
+            Some(title.into()),
+            Utc::now() - chrono::Duration::hours(age),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    let group = sidebar.read_with(cx, |sidebar, _| {
+        let group = sidebar
+            .contents
+            .branch_groups
+            .values()
+            .next()
+            .expect("three threads on the same branch form a group")
+            .clone();
+        assert_eq!(group.len(), 3);
+        group
+    });
+    let mut mixed = group.to_vec();
+    let mut other = (*mixed[1]).clone();
+    other.worktrees = vec![ThreadItemWorktreeInfo {
+        branch_name: Some("another-branch".into()),
+        ..Default::default()
+    }];
+    mixed[1] = Arc::new(other);
+    let groups = branch_thread_groups(&mixed);
+    assert_eq!(groups.len(), 2);
+    let mut entries = Vec::new();
+    Sidebar::push_entries_by_display_time(
+        &mut entries,
+        Vec::new(),
+        mixed,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter_map(ListEntry::session_id)
+            .map(|session| session.0.as_ref())
+            .collect::<Vec<_>>(),
+        ["new", "old", "middle"]
+    );
+    let ungrouped = branch_thread_groups(&[group.first().expect("first thread").clone()]);
+    assert!(ungrouped.is_empty(), "one thread keeps its standalone row");
+
+    type_in_search(&sidebar, "Newest task", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, ListEntry::Thread(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .branch_groups
+                .get(&group[0].metadata.thread_id)
+                .expect("full branch group survives filtering")
+                .len(),
+            3
+        );
+    });
+    cx.draw(
+        point(px(0.), px(0.)),
+        gpui::size(px(400.), px(400.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    assert!(cx.debug_bounds("branch-thread-group").is_some());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_branch_threads(&group, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        for thread in group.iter() {
+            assert!(
+                store
+                    .entry(thread.metadata.thread_id)
+                    .expect("archived thread")
+                    .archived
+            );
+        }
     });
 }
 

@@ -367,6 +367,44 @@ struct TerminalEntry {
     highlight_positions: Vec<usize>,
 }
 
+fn thread_branch_key(thread: &ThreadEntry) -> Option<SharedString> {
+    if thread.draft == Some(DraftKind::Empty) {
+        return None;
+    }
+    let mut branches = thread
+        .worktrees
+        .iter()
+        .filter_map(|worktree| worktree.branch_name.as_ref())
+        .filter(|branch| !branch.is_empty());
+    let branch = branches.next()?.clone();
+    branches.all(|other| other == &branch).then_some(branch)
+}
+
+fn branch_thread_groups(
+    threads: &[Arc<ThreadEntry>],
+) -> HashMap<ThreadId, Arc<[Arc<ThreadEntry>]>> {
+    let mut branches: HashMap<SharedString, Vec<Arc<ThreadEntry>>> = HashMap::new();
+    let mut seen_threads = HashSet::new();
+    for thread in threads {
+        if seen_threads.insert(thread.metadata.thread_id)
+            && let Some(branch) = thread_branch_key(thread)
+        {
+            branches.entry(branch).or_default().push(thread.clone());
+        }
+    }
+    let mut groups = HashMap::new();
+    for mut threads in branches.into_values().filter(|threads| threads.len() >= 2) {
+        threads.sort_by_key(|thread| {
+            std::cmp::Reverse(Sidebar::thread_display_time(&thread.metadata))
+        });
+        let threads: Arc<[Arc<ThreadEntry>]> = threads.into();
+        for thread in threads.iter() {
+            groups.insert(thread.metadata.thread_id, threads.clone());
+        }
+    }
+    groups
+}
+
 impl ThreadEntry {
     /// Updates this thread entry with active thread information.
     ///
@@ -495,6 +533,7 @@ impl From<TerminalEntry> for ListEntry {
 #[derive(Default)]
 struct SidebarContents {
     entries: Vec<ListEntry>,
+    branch_groups: HashMap<ThreadId, Arc<[Arc<ThreadEntry>]>>,
     notified_threads: HashSet<agent_ui::ThreadId>,
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
@@ -514,11 +553,28 @@ enum EntryShape {
         // `!is_collapsed && !has_threads`).
         is_collapsed: bool,
     },
-    Thread(ThreadId),
+    Thread {
+        thread_id: ThreadId,
+        grouped: bool,
+        branch_header: Option<SharedString>,
+    },
     Terminal(TerminalId),
 }
 
 impl SidebarContents {
+    fn is_branch_header(&self, index: usize, thread_id: ThreadId) -> bool {
+        let Some(group) = self.branch_groups.get(&thread_id) else {
+            return false;
+        };
+        let previous_group = index
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
+            .and_then(|entry| match entry {
+                ListEntry::Thread(thread) => self.branch_groups.get(&thread.metadata.thread_id),
+                _ => None,
+            });
+        previous_group.is_none_or(|previous| !Arc::ptr_eq(previous, group))
+    }
     fn is_thread_notified(&self, thread_id: &agent_ui::ThreadId) -> bool {
         self.notified_threads.contains(thread_id)
     }
@@ -1653,6 +1709,7 @@ impl Sidebar {
         let old_statuses = &self.live_thread_statuses;
 
         let mut entries = Vec::new();
+        let mut branch_groups = HashMap::new();
         let mut notified_threads = previous.notified_threads;
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
@@ -2089,6 +2146,7 @@ impl Sidebar {
                 }
             }
 
+            branch_groups.extend(branch_thread_groups(&threads));
             let has_visible_rows = !threads.is_empty() || !terminals.is_empty();
             let has_stored_thread_rows = !should_load_threads && !has_visible_rows && {
                 let store = ThreadMetadataStore::global(cx).read(cx);
@@ -2123,15 +2181,22 @@ impl Sidebar {
                                 ..Default::default()
                             }
                         });
-                        if let Some(positions) = fuzzy_match_positions(&query, label.title.as_ref())
-                        {
+                        let grouped = branch_groups.contains_key(&thread.metadata.thread_id);
+                        let title = if grouped {
+                            thread.metadata.display_title()
+                        } else {
+                            label.title.clone()
+                        };
+                        if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
                             thread.highlight_positions = positions;
                         }
-                        worktree_matched = label
-                            .user
-                            .iter()
-                            .chain(label.issue.iter())
-                            .any(|label| fuzzy_match_positions(&query, label).is_some());
+                        worktree_matched = (grouped
+                            && fuzzy_match_positions(&query, &label.title).is_some())
+                            || label
+                                .user
+                                .iter()
+                                .chain(label.issue.iter())
+                                .any(|label| fuzzy_match_positions(&query, label).is_some());
                         for worktree in &mut thread.worktrees {
                             let Some(name) = worktree.worktree_name.as_ref() else {
                                 continue;
@@ -2270,6 +2335,7 @@ impl Sidebar {
 
         self.contents = SidebarContents {
             entries,
+            branch_groups,
             notified_threads,
             notified_terminals,
             project_header_indices,
@@ -2363,20 +2429,37 @@ impl Sidebar {
         &'a self,
         multi_workspace: &'a MultiWorkspace,
     ) -> impl Iterator<Item = EntryShape> + 'a {
-        self.contents.entries.iter().map(move |entry| match entry {
-            ListEntry::ProjectHeader {
-                key, has_threads, ..
-            } => EntryShape::ProjectHeader {
-                key: key.clone(),
-                has_threads: *has_threads,
-                is_collapsed: multi_workspace
-                    .group_state_by_key(key)
-                    .map(|state| !state.expanded)
-                    .unwrap_or(false),
-            },
-            ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
-            ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
-        })
+        self.contents
+            .entries
+            .iter()
+            .enumerate()
+            .map(move |(index, entry)| match entry {
+                ListEntry::ProjectHeader {
+                    key, has_threads, ..
+                } => EntryShape::ProjectHeader {
+                    key: key.clone(),
+                    has_threads: *has_threads,
+                    is_collapsed: multi_workspace
+                        .group_state_by_key(key)
+                        .map(|state| !state.expanded)
+                        .unwrap_or(false),
+                },
+                ListEntry::Thread(thread) => EntryShape::Thread {
+                    thread_id: thread.metadata.thread_id,
+                    grouped: self
+                        .contents
+                        .branch_groups
+                        .contains_key(&thread.metadata.thread_id),
+                    branch_header: self
+                        .contents
+                        .is_branch_header(index, thread.metadata.thread_id)
+                        .then(|| thread_branch_key(thread))
+                        .flatten(),
+                },
+                ListEntry::Terminal(terminal) => {
+                    EntryShape::Terminal(terminal.metadata.terminal_id)
+                }
+            })
     }
 
     /// Detects drafts that just went from empty back to having content and
@@ -2526,7 +2609,28 @@ impl Sidebar {
                     cx,
                 )
             }
-            ListEntry::Thread(thread) => self.render_thread(ix, thread, is_active, is_selected, cx),
+            ListEntry::Thread(thread) => {
+                let group = self
+                    .contents
+                    .branch_groups
+                    .get(&thread.metadata.thread_id)
+                    .cloned();
+                let row =
+                    self.render_thread(ix, thread, is_active, is_selected, group.is_some(), cx);
+                if let Some(group) = group {
+                    v_flex()
+                        .w_full()
+                        .when(
+                            self.contents
+                                .is_branch_header(ix, thread.metadata.thread_id),
+                            |this| this.child(self.render_branch_header(ix, &group, thread, cx)),
+                        )
+                        .child(div().pl_3().child(row))
+                        .into_any_element()
+                } else {
+                    row
+                }
+            }
             ListEntry::Terminal(terminal) => {
                 self.render_terminal(ix, terminal, is_active, is_selected, cx)
             }
@@ -6197,13 +6301,30 @@ impl Sidebar {
             }
         }
 
-        let row_entries = terminals
+        let row_entries: Vec<_> = terminals
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)))
+            .collect();
 
-        for entry in row_entries {
+        let mut ordered_entries = Vec::new();
+        let mut emitted_branches = HashSet::new();
+        for entry in &row_entries {
+            if let ListEntry::Thread(thread) = entry
+                && let Some(branch) = thread_branch_key(thread)
+            {
+                if emitted_branches.insert(branch.clone()) {
+                    ordered_entries.extend(row_entries.iter().filter(|entry| {
+                        matches!(entry, ListEntry::Thread(thread) if thread_branch_key(thread).as_ref() == Some(&branch))
+                    }).cloned());
+                }
+            } else {
+                ordered_entries.push(entry.clone());
+            }
+        }
+
+        for entry in ordered_entries {
             if let ListEntry::Thread(thread) = &entry {
                 if let Some(session_id) = &thread.metadata.session_id {
                     current_session_ids.insert(session_id.clone());
@@ -6676,12 +6797,148 @@ impl Sidebar {
         });
     }
 
+    fn archive_branch_threads(
+        &mut self,
+        group: &[Arc<ThreadEntry>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut threads = group.to_vec();
+        threads.sort_by_key(|thread| {
+            self.active_entry
+                .as_ref()
+                .is_some_and(|active| active.is_active_thread(&thread.metadata.thread_id))
+        });
+        for thread in threads {
+            if let Some(session_id) = &thread.metadata.session_id {
+                self.archive_thread(session_id, window, cx);
+            } else {
+                self.remove_draft(thread.metadata.thread_id, &thread.workspace, window, cx);
+            }
+            self.update_entries(cx);
+        }
+    }
+
+    fn render_branch_header(
+        &self,
+        index: usize,
+        group: &Arc<[Arc<ThreadEntry>]>,
+        visible_thread: &ThreadEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(thread) = group.first() else {
+            return div().into_any_element();
+        };
+        let Some(label) = thread_branch_label(&thread.worktrees) else {
+            return div().into_any_element();
+        };
+        let busy = group
+            .iter()
+            .any(|thread| self.continuing_threads.contains(&thread.metadata.thread_id));
+        let group_for_archive = group.clone();
+        let metadata = thread.metadata.clone();
+        let workspace = thread.workspace.clone();
+        let branches = thread
+            .worktrees
+            .iter()
+            .filter_map(|worktree| {
+                worktree.branch_name.as_ref().map(|branch| {
+                    (
+                        PathBuf::from(worktree.full_path.as_ref()),
+                        branch.to_string(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let visible_entry = ActivatableEntry::Thread {
+            metadata: visible_thread.metadata.clone(),
+        };
+        let hover_group: SharedString = format!("branch-header-{index}").into();
+        v_flex()
+            .id(("branch-thread-group", index))
+            .group(&hover_group)
+            .hover(|this| this.bg(cx.theme().colors().ghost_element_hover))
+            .px_1p5()
+            .pt_2()
+            .pb_1()
+            .gap_0p5()
+            .debug_selector(|| "branch-thread-group".into())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selection = None;
+                this.activate_entry(&visible_entry, window, cx);
+            }))
+            .child(
+                h_flex()
+                    .h_6()
+                    .gap_1()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(label.title).truncate()),
+                    )
+                    .child(
+                        IconButton::new(("archive-branch-threads", index), IconName::Archive)
+                            .visible_on_hover(&hover_group)
+                            .icon_size(IconSize::Small)
+                            .disabled(busy)
+                            .tooltip(Tooltip::text("Archive All Threads on This Branch"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.archive_branch_threads(&group_for_archive, window, cx);
+                            })),
+                    )
+                    .map(|this| {
+                        if busy {
+                            this.child(
+                                div().w(rems(2.)).flex().justify_center().child(
+                                    Icon::new(IconName::LoadCircle)
+                                        .size(IconSize::Small)
+                                        .with_rotate_animation(2),
+                                ),
+                            )
+                        } else {
+                            this.child(
+                                IconButton::new(("continue-branch", index), IconName::ArrowRight)
+                                    .visible_on_hover(&hover_group)
+                                    .width(rems(2.))
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Continue Branch in a New Thread"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.continue_thread(
+                                            metadata.clone(),
+                                            workspace.clone(),
+                                            branches.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .when_some(label.user, |this, user| {
+                        this.child(Label::new(user).size(LabelSize::Small).color(Color::Muted))
+                    })
+                    .when_some(label.issue, |this, issue| {
+                        this.child(Label::new(issue).size(LabelSize::Small).color(Color::Muted))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_thread(
         &self,
         ix: usize,
         thread: &ThreadEntry,
         is_active: bool,
         is_focused: bool,
+        grouped: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_notification = self.contents.is_thread_notified(&thread.metadata.thread_id);
@@ -6725,7 +6982,7 @@ impl Sidebar {
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
 
-        let timestamp: SharedString = if is_empty_draft {
+        let timestamp: SharedString = if is_empty_draft || grouped {
             SharedString::default()
         } else {
             format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
@@ -6747,32 +7004,40 @@ impl Sidebar {
                 .regenerating_titles
                 .contains(&thread.metadata.thread_id);
 
+        let title = if grouped {
+            thread.metadata.display_title()
+        } else {
+            title
+        };
         let thread_item = ThreadItem::new(id, title)
-            .branch_layout(branch_user, branch_issue)
+            .when(!grouped, |this| {
+                this.branch_layout(branch_user, branch_issue)
+            })
             .base_bg(sidebar_bg)
             .icon(icon)
             .when(is_draft, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
             })
             .status(thread.status)
+            .show_agent_with_status(grouped)
             .when_some(icon_svg, |this, svg| {
                 this.custom_icon_from_external_svg(svg)
             })
-            .worktrees(worktrees)
+            .when(!grouped, |this| this.worktrees(worktrees))
             .timestamp(timestamp)
             .highlight_positions(thread.highlight_positions.to_vec())
-            .title_generating(title_generating && !has_branch)
+            .title_generating(title_generating && (grouped || !has_branch))
             .notified(has_notification)
-            .when(thread.diff_stats.lines_added > 0, |this| {
+            .when(!grouped && thread.diff_stats.lines_added > 0, |this| {
                 this.added(thread.diff_stats.lines_added as usize)
             })
-            .when(thread.diff_stats.lines_removed > 0, |this| {
+            .when(!grouped && thread.diff_stats.lines_removed > 0, |this| {
                 this.removed(thread.diff_stats.lines_removed as usize)
             })
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
-            .when(is_continuing, |this| {
+            .when(is_continuing && !grouped, |this| {
                 this.trailing_slot(
                     div()
                         .id(("continuing-thread", ix))
@@ -6904,7 +7169,26 @@ impl Sidebar {
                     h_flex()
                         .gap_0p5()
                         .when_some(contextual_action, |this, action| this.child(action))
-                        .when(!is_continuing, |this| this.child(continue_button)),
+                        .when(grouped && can_request_stop, |this| {
+                            this.when_some(session_id_for_delete.clone(), |this, session_id| {
+                                this.child(
+                                    IconButton::new(
+                                        ("archive-grouped-thread", ix),
+                                        IconName::Archive,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Archive Thread"))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.archive_thread(&session_id, window, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                        })
+                        .when(!is_continuing && !grouped, |this| {
+                            this.child(continue_button)
+                        }),
                 )
             })
             .on_click({

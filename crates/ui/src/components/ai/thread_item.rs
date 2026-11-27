@@ -52,6 +52,7 @@ pub struct ThreadItem {
     branch_issue: Option<SharedString>,
     notified: bool,
     status: AgentThreadStatus,
+    show_agent_with_status: bool,
     selected: bool,
     focused: bool,
     hovered: bool,
@@ -90,6 +91,7 @@ impl ThreadItem {
             branch_issue: None,
             notified: false,
             status: AgentThreadStatus::default(),
+            show_agent_with_status: false,
             selected: false,
             focused: false,
             hovered: false,
@@ -159,6 +161,11 @@ impl ThreadItem {
 
     pub fn status(mut self, status: AgentThreadStatus) -> Self {
         self.status = status;
+        self
+    }
+
+    pub fn show_agent_with_status(mut self, show: bool) -> Self {
+        self.show_agent_with_status = show;
         self
     }
 
@@ -356,19 +363,25 @@ impl RenderOnce for ThreadItem {
             None
         };
 
-        let icon = if self.status == AgentThreadStatus::Running {
-            icon_container()
-                .child(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2),
-                )
-                .into_any_element()
-        } else if let Some(status_icon) = status_icon {
-            icon_container().child(status_icon).into_any_element()
+        let status_element = if self.status == AgentThreadStatus::Running {
+            Some(
+                Icon::new(IconName::LoadCircle)
+                    .size(IconSize::Small)
+                    .color(Color::Muted)
+                    .with_rotate_animation(2)
+                    .into_any_element(),
+            )
         } else {
-            icon_container().child(agent_icon).into_any_element()
+            status_icon.map(IntoElement::into_any_element)
+        };
+        let icon = match status_element {
+            Some(status) if self.show_agent_with_status => h_flex()
+                .gap_1()
+                .child(icon_container().child(agent_icon))
+                .child(icon_container().child(status))
+                .into_any_element(),
+            Some(status) => icon_container().child(status).into_any_element(),
+            None => icon_container().child(agent_icon).into_any_element(),
         };
 
         let mut icon = Some(icon);
