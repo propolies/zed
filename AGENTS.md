@@ -1,5 +1,6 @@
 # Fork ownership and workflow
 
+- Never create commits or push commits, branches, or tags unless the user explicitly instructs you to do so. Requests to implement, fix, test, or finalize changes do not authorize committing or pushing. This restriction takes precedence over the branch and merge workflow below.
 - This repository is our own fork of Zed. All work stays on our fork.
 - Keep our customized version on the long-lived `custom` branch. Base feature branches on `custom` and merge completed work back into `custom`; target `custom` for pull requests within our fork.
 - Keep the upstream default branch free of fork-specific changes so we can bring in upstream updates later. To update, fetch upstream, merge the chosen upstream commit or release into `custom` (optionally through an update branch), resolve conflicts, and run the relevant checks before pushing to our fork. Prefer merges over rebasing the shared `custom` branch to preserve its history.
