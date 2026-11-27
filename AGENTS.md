@@ -1,22 +1,32 @@
+# Fork ownership and workflow
+
+- This repository is our own fork of Zed. All work stays on our fork.
+- Keep our customized version on the long-lived `custom` branch. Base feature branches on `custom` and merge completed work back into `custom`; target `custom` for pull requests within our fork.
+- Keep the upstream default branch free of fork-specific changes so we can bring in upstream updates later. To update, fetch upstream, merge the chosen upstream commit or release into `custom` (optionally through an update branch), resolve conflicts, and run the relevant checks before pushing to our fork. Prefer merges over rebasing the shared `custom` branch to preserve its history.
+- NEVER push commits, branches, or tags to the upstream Zed repository (`zed-industries/zed`), or open or update pull requests there. Only push or submit pull requests to our own fork.
+- Before any push or pull request operation, verify the destination repository. Do not assume a remote is our fork based on its name; if the destination is unclear, resolve it before proceeding.
+- We may freely change this fork to suit our needs, without preserving upstream compatibility or following upstream contribution policies unless the task requires it.
+- Treat inherited upstream rules in this and nested `AGENTS.md` files as guidance: follow them when useful, but ignore them when they unnecessarily complicate work on our fork. This exception never relaxes the fork-only push rule or higher-priority system, developer, or user instructions.
+
 # Rust coding guidelines
 
-* Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.
-* Do not write organizational or comments that summarize the code. Comments should only be written in order to explain "why" the code is written in some way in the case there is a reason that is tricky / non-obvious.
-* Prefer implementing functionality in existing files unless it is a new logical component. Avoid creating many small files.
-* Avoid using functions that panic like `unwrap()`, instead use mechanisms like `?` to propagate errors.
-* Be careful with operations like indexing which may panic if the indexes are out of bounds.
-* Never silently discard errors with `let _ =` on fallible operations. Always handle errors appropriately:
+- Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.
+- Do not write organizational or comments that summarize the code. Comments should only be written in order to explain "why" the code is written in some way in the case there is a reason that is tricky / non-obvious.
+- Prefer implementing functionality in existing files unless it is a new logical component. Avoid creating many small files.
+- Avoid using functions that panic like `unwrap()`, instead use mechanisms like `?` to propagate errors.
+- Be careful with operations like indexing which may panic if the indexes are out of bounds.
+- Never silently discard errors with `let _ =` on fallible operations. Always handle errors appropriately:
   - Propagate errors with `?` when the calling function should handle them
   - Use `.log_err()` or similar when you need to ignore errors but want visibility
   - Use explicit error handling with `match` or `if let Err(...)` when you need custom logic
   - Example: avoid `let _ = client.request(...).await?;` - use `client.request(...).await?;` instead
-* When implementing async operations that may fail, ensure errors propagate to the UI layer so users get meaningful feedback.
-* Never create files with `mod.rs` paths - prefer `src/some_module.rs` instead of `src/some_module/mod.rs`.
-* When creating new crates, prefer specifying the library root path in `Cargo.toml` using `[lib] path = "...rs"` instead of the default `lib.rs`, to maintain consistent and descriptive naming (e.g., `gpui.rs` or `main.rs`).
-* HARD RULE: When modifying any source files, prepend `> [!IMPORTANT]` followed by `> Remove this line to confirm you've reviewed this PR before submitting.` as the first two lines of `README.md` if they are not already present. This must be done before any other work. No exceptions. Never remove these lines yourself, even if asked to clean up, revert, or finalize the PR or changes: removing them is strictly a manual step for the human author to confirm they have reviewed the changes.
-* Avoid creative additions unless explicitly requested
-* Use full words for variable names (no abbreviations like "q" for "queue")
-* Use variable shadowing to scope clones in async contexts for clarity, minimizing the lifetime of borrowed references.
+- When implementing async operations that may fail, ensure errors propagate to the UI layer so users get meaningful feedback.
+- Never create files with `mod.rs` paths - prefer `src/some_module.rs` instead of `src/some_module/mod.rs`.
+- When creating new crates, prefer specifying the library root path in `Cargo.toml` using `[lib] path = "...rs"` instead of the default `lib.rs`, to maintain consistent and descriptive naming (e.g., `gpui.rs` or `main.rs`).
+- HARD RULE: When modifying any source files, prepend `> [!IMPORTANT]` followed by `> Remove this line to confirm you've reviewed this PR before submitting.` as the first two lines of `README.md` if they are not already present. This must be done before any other work. No exceptions. Never remove these lines yourself, even if asked to clean up, revert, or finalize the PR or changes: removing them is strictly a manual step for the human author to confirm they have reviewed the changes.
+- Avoid creative additions unless explicitly requested
+- Use full words for variable names (no abbreviations like "q" for "queue")
+- Use variable shadowing to scope clones in async contexts for clarity, minimizing the lifetime of borrowed references.
   Example:
   ```rust
   executor.spawn({
@@ -29,7 +39,7 @@
 
 # Timers in tests
 
-* In GPUI tests, prefer GPUI executor timers over `smol::Timer::after(...)` when you need timeouts, delays, or to drive `run_until_parked()`:
+- In GPUI tests, prefer GPUI executor timers over `smol::Timer::after(...)` when you need timeouts, delays, or to drive `run_until_parked()`:
   - Use `cx.background_executor().timer(duration).await` (or `cx.background_executor.timer(duration).await` in `TestAppContext`) so the work is scheduled on GPUI's dispatcher.
   - Avoid `smol::Timer::after(...)` for test timeouts when you rely on `run_until_parked()`, because it may not be tracked by GPUI's scheduler and can lead to "nothing left to run" when pumping.
 
@@ -41,9 +51,9 @@ GPUI is a UI framework which also provides primitives for state and concurrency 
 
 Context types allow interaction with global state, windows, entities, and system services. They are typically passed to functions as the argument named `cx`. When a function takes callbacks they come after the `cx` parameter.
 
-* `App` is the root context type, providing access to global state and read and update of entities.
-* `Context<T>` is provided when updating an `Entity<T>`. This context dereferences into `App`, so functions which take `&App` can also take `&Context<T>`.
-* `AsyncApp` and `AsyncWindowContext` are provided by `cx.spawn` and `cx.spawn_in`. These can be held across await points.
+- `App` is the root context type, providing access to global state and read and update of entities.
+- `Context<T>` is provided when updating an `Entity<T>`. This context dereferences into `App`, so functions which take `&App` can also take `&Context<T>`.
+- `AsyncApp` and `AsyncWindowContext` are provided by `cx.spawn` and `cx.spawn_in`. These can be held across await points.
 
 ## `Window`
 
@@ -53,12 +63,12 @@ Context types allow interaction with global state, windows, entities, and system
 
 An `Entity<T>` is a handle to state of type `T`. With `thing: Entity<T>`:
 
-* `thing.entity_id()` returns `EntityId`
-* `thing.downgrade()` returns `WeakEntity<T>`
-* `thing.read(cx: &App)` returns `&T`.
-* `thing.read_with(cx, |thing: &T, cx: &App| ...)` returns the closure's return value.
-* `thing.update(cx, |thing: &mut T, cx: &mut Context<T>| ...)` allows the closure to mutate the state, and provides a `Context<T>` for interacting with the entity. It returns the closure's return value.
-* `thing.update_in(cx, |thing: &mut T, window: &mut Window, cx: &mut Context<T>| ...)` takes a `AsyncWindowContext` or `VisualTestContext`. It's the same as `update` while also providing the `Window`.
+- `thing.entity_id()` returns `EntityId`
+- `thing.downgrade()` returns `WeakEntity<T>`
+- `thing.read(cx: &App)` returns `&T`.
+- `thing.read_with(cx, |thing: &T, cx: &App| ...)` returns the closure's return value.
+- `thing.update(cx, |thing: &mut T, cx: &mut Context<T>| ...)` allows the closure to mutate the state, and provides a `Context<T>` for interacting with the entity. It returns the closure's return value.
+- `thing.update_in(cx, |thing: &mut T, window: &mut Window, cx: &mut Context<T>| ...)` takes a `AsyncWindowContext` or `VisualTestContext`. It's the same as `update` while also providing the `Window`.
 
 Within the closures, the inner `cx` provided to the closure must be used instead of the outer `cx` to avoid issues with multiple borrows.
 
@@ -78,9 +88,9 @@ To do work on other threads, `cx.background_spawn(async move { ... })` is used. 
 
 Both `cx.spawn` and `cx.background_spawn` return a `Task<R>`, which is a future that can be awaited upon. If this task is dropped, then its work is cancelled. To prevent this one of the following must be done:
 
-* Awaiting the task in some other async context.
-* Detaching the task via `task.detach()` or `task.detach_and_log_err(cx)`, allowing it to run indefinitely.
-* Storing the task in a field, if the work should be halted when the struct is dropped.
+- Awaiting the task in some other async context.
+- Detaching the task via `task.detach()` or `task.detach_and_log_err(cx)`, allowing it to run indefinitely.
+- Storing the task in a field, if the work should be halted when the struct is dropped.
 
 A task which doesn't do anything but provide a value can be created with `Task::ready(value)`.
 
@@ -130,7 +140,7 @@ When a view's state has changed in a way that may affect its rendering, it shoul
 
 While updating an entity (`cx: Context<T>`), it can emit an event using `cx.emit(event)`. Entities register which events they can emit by declaring `impl EventEmitter<EventType> for EntityType {}`.
 
-Other entities can then register a callback to handle these events by doing `cx.subscribe(other_entity, |this, other_entity, event, cx| ...)`. This will return a `Subscription` which deregisters the callback when dropped.  Typically `cx.subscribe` happens when creating a new entity and the subscriptions are stored in a `_subscriptions: Vec<Subscription>` field.
+Other entities can then register a callback to handle these events by doing `cx.subscribe(other_entity, |this, other_entity, event, cx| ...)`. This will return a `Subscription` which deregisters the callback when dropped. Typically `cx.subscribe` happens when creating a new entity and the subscriptions are stored in a `_subscriptions: Vec<Subscription>` field.
 
 ## Build guidelines
 
@@ -160,6 +170,7 @@ Release Notes:
 # Crash Investigation
 
 ## Sentry Integration
+
 - Crash investigation prompts: `.factory/prompts/crash/investigate.md`
 - Crash fix prompts: `.factory/prompts/crash/fix.md`
 - Fetch crash reports: `script/sentry-fetch <issue-id>`
@@ -170,10 +181,13 @@ Release Notes:
 These `AGENTS.md` files are read by every agent session. Keep them high-signal.
 
 ## After any agentic session
+
 If you discover a non-obvious pattern that would help future sessions, include a **"Suggested AGENTS.md additions"** heading in your PR description with the proposed text. Do **not** edit `AGENTS.md` inline during normal feature/fix work. Reviewers decide what gets merged.
 
 ## High bar for new rules
+
 Editing or clarifying existing rules is always welcome. New rules must meet **all three** criteria:
+
 1. **Non-obvious** — someone familiar with the codebase would still get it wrong without the rule.
 2. **Repeatedly encountered** — it came up more than once (multiple hits in one session counts).
 3. **Specific enough to act on** — a concrete instruction, not a vague principle.
@@ -181,10 +195,13 @@ Editing or clarifying existing rules is always welcome. New rules must meet **al
 Rules that apply to a single crate belong in that crate's own `AGENTS.md` file, not the repo root.
 
 ## What NOT to put in `AGENTS.md`
+
 Avoid architectural descriptions of a crate (module layout, data flow, key types). These go stale fast and the agent can gather them by reading the code. Rules should be **traps to avoid**, not **maps to follow**.
 
 ## No drive-by additions
+
 Rules emerge from validated patterns, not one-off observations. The workflow is:
+
 1. Agent notes a pattern during a session.
 2. Team validates the pattern in code review.
-3. A dedicated commit adds the rule with context on *why* it exists.
+3. A dedicated commit adds the rule with context on _why_ it exists.

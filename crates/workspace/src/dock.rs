@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
+    ButtonLike, ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
     right_click_menu,
 };
 use util::ResultExt as _;
@@ -1522,12 +1522,39 @@ impl Render for PanelButtons {
                         })
                         .anchor(menu_anchor)
                         .attach(menu_attach)
-                        .trigger(move |is_active, _window, _cx| {
+                        .trigger(move |is_active, window, cx| {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
-                            let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Small)
-                                .toggle_state(is_active_button)
+                            let button_label = match name {
+                                "Project Panel" => Some("files"),
+                                "GitPanel" => Some("diff"),
+                                _ => None,
+                            };
+                            let button_id = (name, is_active_button as u64);
+                            let button = if let Some(label) = button_label {
+                                let color = if is_active_button {
+                                    Color::Selected
+                                } else {
+                                    Color::Default
+                                };
+                                ButtonLike::new(button_id)
+                                    .toggle_state(is_active_button)
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .pr_1()
+                                            .child(
+                                                Icon::new(icon).size(IconSize::Small).color(color),
+                                            )
+                                            .child(Label::new(label).color(color)),
+                                    )
+                            } else {
+                                IconButton::new(button_id, icon)
+                                    .icon_size(IconSize::Small)
+                                    .toggle_state(is_active_button)
+                                    .render(window, cx)
+                            };
+                            let button = button
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
                                 .on_click({
