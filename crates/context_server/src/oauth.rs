@@ -1098,13 +1098,18 @@ impl OAuthCallback {
 /// the future to receive the callback.
 ///
 /// The server accepts exactly one request on `/callback`, validates that it
-/// contains `code` and `state` query parameters, responds with a minimal
-/// HTML page telling the user they can close the tab, and shuts down.
+/// contains `code` and `state` query parameters and shuts down.
 ///
 /// The callback server shuts down when the returned future is dropped (e.g.
 /// because the authentication task was cancelled), or after a timeout.
-pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAuthCallback>>)> {
-    let (redirect_uri, rx) = oauth_callback_server::start_oauth_callback_server()?;
+pub fn start_callback_server(
+    show_success_page: bool,
+) -> Result<(String, BoxFuture<'static, Result<OAuthCallback>>)> {
+    let (redirect_uri, rx) = if show_success_page {
+        oauth_callback_server::start_oauth_callback_server()?
+    } else {
+        oauth_callback_server::start_oauth_callback_server_without_success_page()?
+    };
     let future = async move {
         match rx.await {
             Ok(Ok(params)) => Ok(OAuthCallback {

@@ -1473,18 +1473,20 @@ impl ContextServerStore {
         rand::rng().fill(&mut state_bytes);
         let state_param: String = state_bytes.iter().map(|b| format!("{:02x}", b)).collect();
 
-        // Start a loopback HTTP server on an ephemeral port. The redirect URI
-        // includes this port so the browser sends the callback directly to our
-        // process.
-        let (redirect_uri, callback_rx) =
-            oauth::start_callback_server().context("Failed to start OAuth callback server")?;
-
-        let http_client = cx.update(|cx| cx.http_client());
-        let credentials_provider = cx.update(|cx| zed_credentials_provider::global(cx));
         let server_url = match configuration.as_ref() {
             ContextServerConfiguration::Http { url, .. } => url.clone(),
             _ => anyhow::bail!("OAuth authentication only supported for HTTP servers"),
         };
+        let return_to_zed = server_url.host_str() == Some("mcp.linear.app");
+
+        // Start a loopback HTTP server on an ephemeral port. The redirect URI
+        // includes this port so the browser sends the callback directly to our
+        // process.
+        let (redirect_uri, callback_rx) = oauth::start_callback_server(!return_to_zed)
+            .context("Failed to start OAuth callback server")?;
+
+        let http_client = cx.update(|cx| cx.http_client());
+        let credentials_provider = cx.update(|cx| zed_credentials_provider::global(cx));
 
         let client_registration = match configuration.as_ref() {
             ContextServerConfiguration::Http {
@@ -1591,6 +1593,9 @@ impl ContextServerStore {
 
         this.update(cx, |this, cx| {
             this.run_server(new_server, configuration, cx);
+            if return_to_zed {
+                cx.activate(true);
+            }
         })?;
 
         Ok(())

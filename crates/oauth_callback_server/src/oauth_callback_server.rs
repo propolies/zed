@@ -244,6 +244,23 @@ mod server {
         String,
         futures::channel::oneshot::Receiver<Result<OAuthCallbackParams>>,
     )> {
+        start_callback_server(config, true)
+    }
+
+    pub fn start_oauth_callback_server_without_success_page() -> Result<(
+        String,
+        futures::channel::oneshot::Receiver<Result<OAuthCallbackParams>>,
+    )> {
+        start_callback_server(OAuthCallbackServerConfig::default(), false)
+    }
+
+    fn start_callback_server(
+        config: OAuthCallbackServerConfig,
+        show_success_page: bool,
+    ) -> Result<(
+        String,
+        futures::channel::oneshot::Receiver<Result<OAuthCallbackParams>>,
+    )> {
         let server = bind_callback_server(&config)?;
         let port = server
             .server_addr()
@@ -304,6 +321,7 @@ mod server {
                 let result = handle_oauth_callback_request(&request, expected_path);
 
                 let (status_code, body) = match &result {
+                    Ok(_) if !show_success_page => (204, String::new()),
                     Ok(_) => (
                         200,
                         oauth_callback_page(
@@ -345,6 +363,37 @@ mod server {
         });
 
         Ok((redirect_uri, rx))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        #[test]
+        fn callback_without_success_page_returns_no_content() -> Result<()> {
+            let (redirect_uri, receiver) = start_oauth_callback_server_without_success_page()?;
+            let redirect_uri = Url::parse(&redirect_uri)?;
+            let port = redirect_uri.port().context("Callback port missing")?;
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                stream,
+                "GET /callback?code=test-code&state=test-state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response)?;
+            assert!(response.starts_with("HTTP/1.1 204 "));
+            let (_, body) = response
+                .split_once("\r\n\r\n")
+                .context("HTTP response missing headers")?;
+            assert!(body.is_empty());
+            let callback = futures::executor::block_on(receiver)??;
+            assert_eq!(callback.code, "test-code");
+            assert_eq!(callback.state, "test-state");
+            Ok(())
+        }
     }
 
     fn handle_oauth_callback_request(
@@ -489,5 +538,5 @@ mod server {
 #[cfg(not(target_family = "wasm"))]
 pub use server::{
     OAuthCallbackParams, OAuthCallbackServerConfig, start_oauth_callback_server,
-    start_oauth_callback_server_with_config,
+    start_oauth_callback_server_with_config, start_oauth_callback_server_without_success_page,
 };

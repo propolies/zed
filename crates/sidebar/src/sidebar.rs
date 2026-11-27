@@ -1,3 +1,4 @@
+mod task_popover;
 mod thread_switcher;
 
 use acp_thread::ThreadStatus;
@@ -114,10 +115,11 @@ enum SerializedSidebarView {
     History,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum NewEntryTarget {
     LastCreatedKind,
     Terminal,
+    Task(PopoverMenuHandle<task_popover::TaskPopover>),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -967,6 +969,8 @@ pub struct Sidebar {
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
+    project_header_task_menu_handles:
+        HashMap<ProjectGroupKey, PopoverMenuHandle<task_popover::TaskPopover>>,
     worktree_default_branches: HashMap<ProjectGroupKey, DefaultBranchCache>,
     _subscriptions: Vec<gpui::Subscription>,
     _draft_editor_observations: Vec<gpui::Subscription>,
@@ -1117,6 +1121,7 @@ impl Sidebar {
             recent_projects_popover_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
+            project_header_task_menu_handles: HashMap::new(),
             worktree_default_branches: HashMap::new(),
             _subscriptions: Vec::new(),
             _draft_editor_observations: Vec::new(),
@@ -1547,6 +1552,10 @@ impl Sidebar {
             this.update_in(cx, |this, window, cx| match target {
                 NewEntryTarget::LastCreatedKind => this.create_new_entry(&workspace, window, cx),
                 NewEntryTarget::Terminal => this.create_new_terminal(&workspace, window, cx),
+                NewEntryTarget::Task(handle) => {
+                    this.activate_workspace(&workspace, window, cx);
+                    cx.defer_in(window, move |_, window, cx| handle.show(window, cx));
+                }
             })?;
             anyhow::Ok(())
         })
@@ -2429,6 +2438,9 @@ impl Sidebar {
                 self.project_header_new_thread_menu_handles
                     .entry(ix)
                     .or_default();
+                self.project_header_task_menu_handles
+                    .entry(key.clone())
+                    .or_default();
 
                 self.render_project_header(
                     ix,
@@ -2654,6 +2666,7 @@ impl Sidebar {
                         h_flex()
                             .gap_px()
                             .pr_1p5()
+                            .child(self.render_new_task_button(ix, id_prefix, key, &group_name, cx))
                             .child(self.render_new_thread_button(
                                 ix,
                                 id_prefix,
@@ -2720,6 +2733,63 @@ impl Sidebar {
         } else {
             header.into_any_element()
         }
+    }
+
+    fn render_new_task_button(
+        &self,
+        ix: usize,
+        id_prefix: &str,
+        key: &ProjectGroupKey,
+        group_name: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handle = self
+            .project_header_task_menu_handles
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        let deployed = handle.is_deployed();
+        let button = IconButton::new(
+            SharedString::from(format!("{id_prefix}project-header-new-task-{ix}")),
+            IconName::ListTodo,
+        )
+        .icon_size(IconSize::Small)
+        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+        .when(!deployed, |button| button.visible_on_hover(group_name));
+        let sidebar = cx.weak_entity();
+        let key = key.clone();
+        PopoverMenu::new(SharedString::from(format!(
+            "{id_prefix}project-header-task-menu-{ix}"
+        )))
+        .with_handle(handle)
+        .trigger_with_tooltip(button, Tooltip::text("Start New Task"))
+        .anchor(gpui::Anchor::TopLeft)
+        .menu(move |window, cx| {
+            let workspace = sidebar
+                .read_with(cx, |sidebar, cx| sidebar.workspace_for_group(&key, cx))
+                .log_err()
+                .flatten();
+            if let Some(workspace) = workspace {
+                Some(task_popover::TaskPopover::build(workspace, window, cx))
+            } else {
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        if let Some(handle) =
+                            sidebar.project_header_task_menu_handles.get(&key).cloned()
+                        {
+                            sidebar.open_workspace_and_create_entry(
+                                &key,
+                                NewEntryTarget::Task(handle),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .log_err();
+                None
+            }
+        })
+        .into_any_element()
     }
 
     fn render_new_thread_button(
