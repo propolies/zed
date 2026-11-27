@@ -7086,6 +7086,118 @@ async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_archive_branch_selects_top_remaining_thread_over_blank_main(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    cx.run_until_parked();
+    for (session, hour) in [
+        ("group-a", 4),
+        ("group-b", 3),
+        ("top-remaining", 2),
+        ("main-old", 1),
+    ] {
+        save_thread_metadata(
+            acp::SessionId::new(session),
+            Some(session.to_string().into()),
+            Utc::now() + chrono::Duration::hours(hour),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    let group = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread)
+                    if thread
+                        .metadata
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|session| session.0.starts_with("group-")) =>
+                {
+                    Some(thread.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(group.len(), 2);
+    let target = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new("top-remaining"))
+            .expect("remaining thread")
+            .thread_id
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_branch_threads(&group, window, cx)
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            sidebar
+                .active_entry
+                .as_ref()
+                .is_some_and(|active| active.is_active_thread(&target))
+        )
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+        Some(target)
+    );
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        for thread in group {
+            assert!(
+                store
+                    .entry(thread.metadata.thread_id)
+                    .expect("archived thread")
+                    .archived
+            );
+        }
+        assert!(!store.entry(target).expect("selected thread").archived);
+    });
+}
+
+#[gpui::test]
+async fn test_empty_main_draft_can_be_dismissed_and_explicitly_reopened(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    cx.run_until_parked();
+    let draft_id = panel.read_with(cx, |panel, cx| {
+        panel.active_thread_id(cx).expect("blank draft")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.remove_draft(
+            draft_id,
+            &ThreadEntryWorkspace::Open(workspace.clone()),
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == draft_id))));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, window, cx)
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.draft == Some(DraftKind::Empty)))));
+}
+
+#[gpui::test]
 async fn test_branch_grouping_and_archive_all_ignore_search_filter(cx: &mut TestAppContext) {
     let (project, fs) = init_test_project_with_git("/project", cx).await;
     fs.as_fake().set_branch_name(

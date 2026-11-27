@@ -1055,6 +1055,7 @@ pub struct Sidebar {
     regenerating_titles: HashSet<ThreadId>,
     continuing_threads: HashSet<ThreadId>,
     continuation_prompts: HashMap<ThreadId, String>,
+    dismissed_empty_drafts: HashSet<ThreadId>,
     /// Starting a rename must seed the current title into the title editor,
     /// so this prevents that BufferEdited event from being interpreted as user input.
     suppress_next_rename_edit: bool,
@@ -1220,6 +1221,7 @@ impl Sidebar {
             regenerating_titles: HashSet::new(),
             continuing_threads: HashSet::new(),
             continuation_prompts: HashMap::new(),
+            dismissed_empty_drafts: HashSet::new(),
             suppress_next_rename_edit: false,
 
             thread_last_accessed: HashMap::new(),
@@ -2045,7 +2047,15 @@ impl Sidebar {
                     .and_then(|panel| panel.read(cx).active_thread_id(cx));
                 threads.retain(|thread| {
                     if thread.draft != Some(DraftKind::Empty) {
+                        self.dismissed_empty_drafts
+                            .remove(&thread.metadata.thread_id);
                         return true;
+                    }
+                    if self
+                        .dismissed_empty_drafts
+                        .contains(&thread.metadata.thread_id)
+                    {
+                        return false;
                     }
                     if pending_activation.is_some() {
                         return false;
@@ -6797,12 +6807,53 @@ impl Sidebar {
         });
     }
 
+    fn activate_top_remaining_thread(
+        &mut self,
+        excluded: &HashSet<ThreadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let index = self.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.draft != Some(DraftKind::Empty) && !excluded.contains(&thread.metadata.thread_id))
+        });
+        let Some(index) = index else {
+            return false;
+        };
+        self.active_entry = None;
+        self.selection = Some(index);
+        self.confirm(&Confirm, window, cx);
+        self.selection = None;
+        true
+    }
+
+    fn dismiss_empty_draft(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Deleting the active blank draft makes AgentPanel create another one.
+        self.dismissed_empty_drafts.insert(thread_id);
+        if !self.activate_top_remaining_thread(&HashSet::from_iter([thread_id]), window, cx) {
+            self.active_entry = None;
+        }
+        self.update_entries(cx);
+    }
+
     fn archive_branch_threads(
         &mut self,
         group: &[Arc<ThreadEntry>],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_workspace = self.active_workspace(cx);
+        if group.iter().any(|thread| {
+            self.active_entry.as_ref().is_some_and(|entry| entry.is_active_thread(&thread.metadata.thread_id))
+                || matches!(&thread.workspace, ThreadEntryWorkspace::Open(workspace) if active_workspace.as_ref() == Some(workspace))
+        }) {
+            let excluded = group.iter().map(|thread| thread.metadata.thread_id).collect();
+            self.activate_top_remaining_thread(&excluded, window, cx);
+        }
         let mut threads = group.to_vec();
         threads.sort_by_key(|thread| {
             self.active_entry
@@ -7116,8 +7167,7 @@ impl Sidebar {
                     )
                 } else {
                     match thread.draft {
-                        Some(DraftKind::Empty) => None,
-                        Some(DraftKind::WithContent) => Some(
+                        Some(DraftKind::Empty | DraftKind::WithContent) => Some(
                             IconButton::new("discard_thread", IconName::Close)
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
@@ -7577,6 +7627,14 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.contents.entries.iter().any(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == draft_id
+                && thread.draft == Some(DraftKind::Empty)
+                && thread.worktrees.iter().all(|worktree| worktree.kind != ui::WorktreeKind::Linked))
+        }) {
+            self.dismiss_empty_draft(draft_id, window, cx);
+            return;
+        }
         let metadata = ThreadMetadataStore::global(cx)
             .read(cx)
             .entry(draft_id)
@@ -7819,6 +7877,7 @@ impl Sidebar {
         });
 
         if let Some(draft_id) = draft_id {
+            self.dismissed_empty_drafts.remove(&draft_id);
             self.active_entry = Some(ActiveEntry::Thread {
                 thread_id: draft_id,
                 session_id: None,
