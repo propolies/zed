@@ -76,7 +76,7 @@ use workspace::{
 };
 use zed_actions::agent::{Chat, ToggleModelSelector};
 
-use super::config_options::ConfigOptionsView;
+use super::config_options::{ConfigOptionsView, PersistentCodexConfig};
 use super::entry_view_state::EntryViewState;
 use crate::ModeSelector;
 use crate::ModelSelectorPopover;
@@ -1389,6 +1389,7 @@ impl ConversationView {
 
         let side = crate::agent_sidebar_side(cx);
         let thread_location = "current_worktree";
+        let is_codex = agent.agent_id().as_ref() == agent_servers::CODEX_ID;
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
             let connection = match connect_result.await {
@@ -1436,20 +1437,29 @@ impl ConversationView {
             }
 
             let mut resumed_without_history = false;
-            let Some(recovering) = this
-                .read_with(cx, |this, _| this.recovery.is_some())
+            let Some((recovering, thread_id)) = this
+                .read_with(cx, |this, _| (this.recovery.is_some(), this.thread_id))
                 .log_err()
             else {
                 return;
             };
             let result = if let Some(session_id) = resume_session_id.clone() {
                 cx.update(|_, cx| {
+                    let config_options = if is_codex {
+                        PersistentCodexConfig::initial_options(thread_id, cx)
+                            .log_err()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     if connection.supports_load_session() {
-                        connection.clone().load_session(
+                        connection.clone().open_session_with_config(
                             session_id,
                             project.clone(),
                             session_work_dirs,
                             title,
+                            true,
+                            config_options,
                             cx,
                         )
                     } else if recovering {
@@ -1458,11 +1468,13 @@ impl ConversationView {
                         )))
                     } else if connection.supports_resume_session() {
                         resumed_without_history = true;
-                        connection.clone().resume_session(
+                        connection.clone().open_session_with_config(
                             session_id,
                             project.clone(),
                             session_work_dirs,
                             title,
+                            false,
+                            config_options,
                             cx,
                         )
                     } else {
@@ -1503,7 +1515,35 @@ impl ConversationView {
                     }
                     Err(error)
                 }
-                Ok(thread) => Ok(thread),
+                Ok(thread) => {
+                    if is_codex {
+                        let config_options = cx
+                            .update(|_, cx| {
+                                connection.session_config_options(thread.read(cx).session_id(), cx)
+                            })
+                            .log_err()
+                            .flatten();
+                        if let Some(options) = config_options {
+                            let config = PersistentCodexConfig { thread_id, options };
+                            if let Err(error) = config.restore(resume_session_id.is_none(), cx).await {
+                                log::warn!("{error:#}");
+                                cx.update(|_, cx| {
+                                    thread.update(cx, |thread, cx| {
+                                        thread.push_notice(
+                                            acp_v2::Notice::new(
+                                                acp_v2::NoticeSeverity::Warning,
+                                                format!("Could not restore Codex thread configuration. {error:#}"),
+                                            ),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .log_err();
+                            }
+                        }
+                    }
+                    Ok(thread)
+                }
             };
 
             this.update_in(cx, |this, window, cx| {
@@ -1769,6 +1809,17 @@ impl ConversationView {
         if let Some(config_options) = config_options_provider {
             // Use config options - don't create mode_selector or model_selector
             let agent_server = self.agent.clone();
+            let config_options = if agent_server.agent_id().as_ref() == agent_servers::CODEX_ID
+                && thread.read(cx).parent_session_id().is_none()
+                && !config_options.is_read_only()
+            {
+                Rc::new(PersistentCodexConfig {
+                    thread_id: self.thread_id,
+                    options: config_options,
+                })
+            } else {
+                config_options
+            };
             let fs = self.project.read(cx).fs().clone();
             config_options_view =
                 Some(cx.new(|cx| {

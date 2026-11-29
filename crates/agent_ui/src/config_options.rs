@@ -5,11 +5,12 @@ use agent_client_protocol::v2::schema as acp;
 use agent_servers::AgentServer;
 
 use collections::HashSet;
+use db::kvp::KeyValueStore;
 use fs::Fs;
 use fuzzy_nucleo::StringMatchCandidate;
 use gpui::{
-    App, BackgroundExecutor, Context, DismissEvent, Entity, Focusable as _, Subscription, Task,
-    Window, prelude::*,
+    App, AsyncWindowContext, BackgroundExecutor, Context, DismissEvent, Entity, Focusable as _,
+    Subscription, Task, Window, prelude::*,
 };
 use menu::SelectParent;
 use picker::popover_menu::PickerPopoverMenu;
@@ -25,6 +26,7 @@ use workspace::Workspace;
 use zed_actions::agent::ToggleModelSelector;
 
 use crate::model_search;
+use crate::thread_metadata_store::ThreadId;
 use crate::ui::{
     description_tooltip, documentation_aside_side, fast_mode_button, thinking_effort_trigger,
 };
@@ -34,6 +36,187 @@ use crate::{
 };
 
 const PICKER_THRESHOLD: usize = 5;
+const CODEX_THREAD_CONFIG_NAMESPACE: &str = "codex_thread_config";
+
+pub(crate) struct PersistentCodexConfig {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) options: Rc<dyn AgentSessionConfigOptions>,
+}
+
+impl PersistentCodexConfig {
+    fn read(
+        thread_id: ThreadId,
+        store: &KeyValueStore,
+    ) -> anyhow::Result<Option<Vec<(acp::SessionConfigId, AgentConfigOptionValue)>>> {
+        let saved = store
+            .scoped(CODEX_THREAD_CONFIG_NAMESPACE)
+            .read(&thread_id.to_key_string())?;
+        saved
+            .map(|saved| serde_json::from_str(&saved))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn initial_options(
+        thread_id: ThreadId,
+        cx: &App,
+    ) -> anyhow::Result<Vec<acp::InitialSessionConfigOption>> {
+        let mut saved = Self::read(thread_id, &KeyValueStore::global(cx))?.unwrap_or_default();
+        // Codex applies these in order, and setting the model may reset reasoning effort.
+        saved.sort_by_key(|(config_id, _)| match config_id.0.as_ref() {
+            "mode" => 0,
+            "model" => 1,
+            _ => 2,
+        });
+        Ok(saved
+            .into_iter()
+            .map(|(config_id, value)| {
+                let value = match value {
+                    AgentConfigOptionValue::ValueId(id) => acp::SessionConfigOptionValue::id(id),
+                    AgentConfigOptionValue::Boolean(value) => {
+                        acp::SessionConfigOptionValue::boolean(value)
+                    }
+                };
+                acp::InitialSessionConfigOption::new(config_id, value)
+            })
+            .collect())
+    }
+
+    pub(crate) async fn restore(
+        &self,
+        new_session: bool,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        if self.options.is_read_only() {
+            return Ok(());
+        }
+        let store = cx.update(|_, cx| KeyValueStore::global(cx))?;
+        let key = self.thread_id.to_key_string();
+        let Some(mut saved) = Self::read(self.thread_id, &store)? else {
+            if new_session {
+                self.save(store, key).await?;
+            }
+            return Ok(());
+        };
+        let mut failure = Ok(());
+        loop {
+            // Changing the model can change which reasoning levels are available.
+            let next = self
+                .options
+                .config_options()
+                .into_iter()
+                .filter_map(|option| {
+                    let (index, (_, value)) = saved
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (config_id, _))| *config_id == option.config_id)?;
+                    if setting_value_for_config_option(&option).as_ref() == Some(value) {
+                        return None;
+                    }
+                    let value = match (&option.kind, value) {
+                        (
+                            acp::SessionConfigKind::Select(select),
+                            AgentConfigOptionValue::ValueId(id),
+                        ) => {
+                            let id = acp::SessionConfigValueId::new(id.clone());
+                            find_option_name(&select.options, &id)?;
+                            acp::SessionConfigOptionValue::id(id)
+                        }
+                        (
+                            acp::SessionConfigKind::Boolean(_),
+                            AgentConfigOptionValue::Boolean(value),
+                        ) => acp::SessionConfigOptionValue::boolean(*value),
+                        _ => return None,
+                    };
+                    let priority = match option.category {
+                        Some(acp::SessionConfigOptionCategory::Mode) => 0,
+                        Some(acp::SessionConfigOptionCategory::Model) => 1,
+                        _ => 2,
+                    };
+                    Some((priority, index, option.config_id, value))
+                })
+                .min_by_key(|(priority, ..)| *priority);
+            let Some((_, index, id, value)) = next else {
+                break;
+            };
+            saved.remove(index);
+            if let Err(error) = cx
+                .update(|_, cx| self.options.set_config_option(id.clone(), value, cx))?
+                .await
+            {
+                failure = Err(error.context(format!("Restoring Codex option {id}")));
+            }
+        }
+        failure
+    }
+
+    async fn save(&self, store: KeyValueStore, key: String) -> anyhow::Result<()> {
+        let values: Vec<_> = self
+            .options
+            .config_options()
+            .into_iter()
+            .filter_map(|option| {
+                let value = setting_value_for_config_option(&option)?;
+                Some((option.config_id, value))
+            })
+            .collect();
+        store
+            .scoped(CODEX_THREAD_CONFIG_NAMESPACE)
+            .write(key, serde_json::to_string(&values)?)
+            .await
+    }
+
+    pub(crate) fn delete(thread_id: ThreadId, cx: &App) -> Task<anyhow::Result<()>> {
+        let store = KeyValueStore::global(cx);
+        cx.background_spawn(async move {
+            store
+                .scoped(CODEX_THREAD_CONFIG_NAMESPACE)
+                .delete(thread_id.to_key_string())
+                .await
+        })
+    }
+}
+
+impl AgentSessionConfigOptions for PersistentCodexConfig {
+    fn config_options(&self) -> Vec<acp::SessionConfigOption> {
+        self.options.config_options()
+    }
+
+    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+        self.options.description_format()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.options.is_read_only()
+    }
+
+    fn set_config_option(
+        &self,
+        id: acp::SessionConfigId,
+        value: acp::SessionConfigOptionValue,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<acp::SessionConfigOption>>> {
+        let response = self.options.set_config_option(id, value, cx);
+        let config = Self {
+            thread_id: self.thread_id,
+            options: self.options.clone(),
+        };
+        let store = KeyValueStore::global(cx);
+        let key = self.thread_id.to_key_string();
+        cx.spawn(async move |_| {
+            let response = response.await?;
+            config
+                .save(store, key)
+                .await
+                .map_err(|error| error.context("Saving Codex thread configuration"))?;
+            Ok(response)
+        })
+    }
+
+    fn watch(&self, cx: &mut App) -> Option<watch::Receiver<()>> {
+        self.options.watch(cx)
+    }
+}
 
 fn toolbar_category(
     option: &acp::SessionConfigOption,
@@ -1403,6 +1586,108 @@ mod tests {
     use parking_lot::Mutex;
     use project::{AgentId, Project};
     use std::{any::Any, cell::RefCell};
+
+    #[gpui::test]
+    async fn codex_thread_config_survives_session_reload(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let mut window_cx = window
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .expect("test window");
+        let defaults = || {
+            use acp::SessionConfigOptionCategory::*;
+            let select = |id, category, default, selected| {
+                acp::SessionConfigOption::select(
+                    id,
+                    id,
+                    default,
+                    vec![
+                        acp::SessionConfigSelectOption::new(default, default),
+                        acp::SessionConfigSelectOption::new(selected, selected),
+                    ],
+                )
+                .category(category)
+            };
+            vec![
+                select("effort", ThoughtLevel, "medium", "high"),
+                select("model", Model, "gpt-6.1-sol", "gpt-6.2-sol"),
+                select("mode", Mode, "agent", "agent-full-access"),
+                acp::SessionConfigOption::boolean("fast", "Fast Mode", false),
+            ]
+        };
+        let thread_id = ThreadId::new();
+        let original = PersistentCodexConfig {
+            thread_id,
+            options: Rc::new(TestSessionConfigOptions::new(defaults())),
+        };
+        let _original_updates = cx.update(|cx| original.watch(cx));
+        original
+            .restore(true, &mut window_cx)
+            .await
+            .expect("save initial defaults");
+        let choices = [
+            (
+                "mode",
+                acp::SessionConfigOptionValue::id("agent-full-access"),
+            ),
+            ("model", acp::SessionConfigOptionValue::id("gpt-6.2-sol")),
+            ("effort", acp::SessionConfigOptionValue::id("high")),
+            ("fast", acp::SessionConfigOptionValue::boolean(true)),
+        ];
+        for (id, value) in &choices {
+            cx.update(|cx| original.set_config_option((*id).into(), value.clone(), cx))
+                .await
+                .expect("save the confirmed selection");
+        }
+        let expected = original.config_options();
+        drop(original);
+
+        let initial_options = cx
+            .read(|cx| PersistentCodexConfig::initial_options(thread_id, cx))
+            .expect("read options for the open request");
+        assert_eq!(
+            initial_options,
+            choices
+                .clone()
+                .map(|(id, value)| acp::InitialSessionConfigOption::new(id, value))
+        );
+        let initialized_options = Rc::new(TestSessionConfigOptions::new(expected.clone()));
+        PersistentCodexConfig {
+            thread_id,
+            options: initialized_options.clone(),
+        }
+        .restore(false, &mut window_cx)
+        .await
+        .expect("agent restored the options at open");
+        assert!(initialized_options.set_values.borrow().is_empty());
+
+        let reloaded_options = Rc::new(TestSessionConfigOptions::new(defaults()));
+        let reloaded = PersistentCodexConfig {
+            thread_id,
+            options: reloaded_options.clone(),
+        };
+        let _reloaded_updates = cx.update(|cx| reloaded.watch(cx));
+        reloaded
+            .restore(false, &mut window_cx)
+            .await
+            .expect("restore saved thread");
+        assert_eq!(reloaded.config_options(), expected);
+        assert_eq!(
+            reloaded_options.set_values.borrow().as_slice(),
+            choices.map(|(id, value)| (id.to_owned(), value)).as_slice(),
+        );
+
+        let other = PersistentCodexConfig {
+            thread_id: ThreadId::new(),
+            options: Rc::new(TestSessionConfigOptions::new(defaults())),
+        };
+        other
+            .restore(false, &mut window_cx)
+            .await
+            .expect("load another thread");
+        assert_eq!(other.config_options(), defaults());
+    }
 
     #[test]
     fn composer_uses_the_first_matching_option_for_each_toolbar_control() {

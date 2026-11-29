@@ -846,9 +846,9 @@ impl AcpV2Connection {
         Ok(())
     }
 
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
+    /// Codex ships initial configuration support. Other agents opt in through the ACP beta flag.
     fn supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
+        (self.id.as_ref() == crate::CODEX_ID || cx.has_flag::<AcpBetaFeatureFlag>())
             && self
                 .initialize_response
                 .capabilities
@@ -1017,6 +1017,7 @@ impl AcpV2Connection {
         work_dirs: PathList,
         title: Option<SharedString>,
         replay_history: bool,
+        config_options: Vec<acp::InitialSessionConfigOption>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         if is_connection_closed(&self.connection) {
@@ -1080,7 +1081,15 @@ impl AcpV2Connection {
                         log::debug!("Abandoned session initialization ended: {error:#}");
                     }
                     cx.update(|cx| {
-                        self.open_session(session_id, project, work_dirs, title, replay_history, cx)
+                        self.open_session(
+                            session_id,
+                            project,
+                            work_dirs,
+                            title,
+                            replay_history,
+                            config_options,
+                            cx,
+                        )
                     })
                     .await
                 });
@@ -1092,6 +1101,9 @@ impl AcpV2Connection {
             .mcp_servers(context.mcp_servers.clone());
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
+        }
+        if !config_options.is_empty() && self.supports_initial_config_options(cx) {
+            request = request.config_options(config_options);
         }
         let thread =
             match self.create_session_thread(session_id.clone(), project, context, title, cx) {
@@ -1539,7 +1551,7 @@ impl AgentConnection for AcpV2Connection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        self.open_session(session_id, project, work_dirs, title, true, cx)
+        self.open_session(session_id, project, work_dirs, title, true, Vec::new(), cx)
     }
 
     fn resume_session(
@@ -1550,7 +1562,28 @@ impl AgentConnection for AcpV2Connection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        self.open_session(session_id, project, work_dirs, title, false, cx)
+        self.open_session(session_id, project, work_dirs, title, false, Vec::new(), cx)
+    }
+
+    fn open_session_with_config(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replay_history: bool,
+        config_options: Vec<acp::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.open_session(
+            session_id,
+            project,
+            work_dirs,
+            title,
+            replay_history,
+            config_options,
+            cx,
+        )
     }
 
     fn supports_close_session(&self) -> bool {
@@ -3242,6 +3275,55 @@ mod tests {
             harness.closes.is_empty(),
             "releasing a subagent never closes it"
         );
+    }
+
+    #[gpui::test]
+    async fn v2_reopen_sends_saved_options_in_resume_request(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new().session(
+                acp::SessionCapabilities::new().options(acp::SessionOptionsCapabilities::new()),
+            ),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        let options = vec![
+            acp::InitialSessionConfigOption::new(
+                "model",
+                acp::SessionConfigOptionValue::id("large"),
+            ),
+            acp::InitialSessionConfigOption::new(
+                "enabled",
+                acp::SessionConfigOptionValue::boolean(true),
+            ),
+        ];
+        let loading = cx.update(|cx| {
+            harness.client.clone().open_session_with_config(
+                "saved".into(),
+                harness.project.clone(),
+                PathList::new(&[session_path("a")]),
+                None,
+                true,
+                options.clone(),
+                cx,
+            )
+        });
+        let (request, response) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume request");
+        assert_eq!(request.config_options, options);
+        assert!(matches!(
+            request.replay_from,
+            Some(acp::ReplayFrom::Start(_))
+        ));
+        harness.resume_state(acp::StateUpdate::Idle(acp::IdleStateUpdate::new()));
+        response
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resume response");
+        let _thread = bounded(loading, cx).await.expect("loaded session");
+        assert!(harness.config_requests.is_empty());
     }
 
     #[gpui::test]

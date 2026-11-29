@@ -889,16 +889,24 @@ impl Render for TaskPopover {
         }
         v_flex()
             .key_context("LinearTaskPopover")
-            .when(self.continuation.is_some(), |this| {
+            .when(self.planning || self.continuation.is_some(), |this| {
                 this.capture_action(cx.listener(
                     |this, _: &editor::actions::Newline, window, cx| {
-                        this.launch_continuation(window, cx);
+                        if this.continuation.is_some() {
+                            this.launch_continuation(window, cx);
+                        } else {
+                            this.launch(true, window, cx);
+                        }
                     },
                 ))
-                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                    this.launch_continuation(window, cx);
-                }))
             })
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                if this.continuation.is_some() {
+                    this.launch_continuation(window, cx);
+                } else {
+                    this.launch(this.planning, window, cx);
+                }
+            }))
             .w(rems(38.))
             .p_2()
             .elevation_3(cx)
@@ -919,6 +927,68 @@ impl Render for TaskPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn planning_accepts_spaces_and_submits_on_enter(cx: &mut gpui::TestAppContext) {
+        struct SidebarTaskPopover {
+            _workspace: Entity<workspace::MultiWorkspace>,
+            popover: Entity<TaskPopover>,
+        }
+
+        impl Render for SidebarTaskPopover {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .key_context("ThreadsSidebar not_searching")
+                    .child(self.popover.clone())
+            }
+        }
+
+        let project =
+            crate::sidebar_tests::init_test_project_with_agent_panel("/my-project", cx).await;
+        cx.update(|cx| {
+            let key_bindings = match settings::KeymapFile::load(
+                include_str!("../../../assets/keymaps/default-windows.json"),
+                cx,
+            ) {
+                settings::KeymapFileLoadResult::Success { key_bindings }
+                | settings::KeymapFileLoadResult::SomeFailedToLoad { key_bindings, .. } => {
+                    key_bindings
+                }
+                settings::KeymapFileLoadResult::JsonParseFailure { error } => panic!("{error}"),
+            };
+            cx.bind_keys(key_bindings);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let multi_workspace =
+                cx.new(|cx| workspace::MultiWorkspace::test_new(project.clone(), window, cx));
+            let workspace = multi_workspace.read(cx).workspace().clone();
+            let popover = TaskPopover::build(workspace, window, cx);
+            popover.update(cx, |popover, cx| {
+                popover.planning = true;
+                popover.notes.focus_handle(cx).focus(window, cx);
+            });
+            SidebarTaskPopover {
+                _workspace: multi_workspace,
+                popover,
+            }
+        });
+        cx.simulate_keystrokes("p l a n space f i r s t");
+        let popover = view.read_with(cx, |view, _| view.popover.clone());
+        popover.read_with(cx, |popover, cx| {
+            assert_eq!(popover.notes.read(cx).text(cx), "plan first");
+            assert!(popover.error.is_none());
+        });
+        cx.simulate_keystrokes("enter");
+        popover.read_with(cx, |popover, cx| {
+            assert_eq!(popover.notes.read(cx).text(cx), "plan first");
+            assert!(
+                popover
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.contains("Paste a Linear branch name"))
+            );
+        });
+    }
 
     #[gpui::test]
     async fn continuation_runs_in_background_and_preserves_user_focus(

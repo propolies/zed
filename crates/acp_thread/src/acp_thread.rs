@@ -344,7 +344,7 @@ pub enum MessageIdentity {
     Keyed(acp_v2::MessageId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum MessageKind {
     User,
     Assistant,
@@ -3851,6 +3851,9 @@ pub struct AcpThread {
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
+    // Entry and chunk positions stay stable until the transcript is truncated.
+    keyed_message_locations: HashMap<(MessageKind, acp_v2::MessageId), MessageLocation>,
+    tool_call_indices: HashMap<acp_v2::ToolCallId, usize>,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -4199,6 +4202,8 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            keyed_message_locations: Default::default(),
+            tool_call_indices: Default::default(),
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4900,11 +4905,13 @@ impl AcpThread {
                 }
                 let state = match &response {
                     Ok(Some(SubmissionResponse::Accepted(receipt))) => {
-                        let echoed = this.entries.iter().any(|entry| {
-                            matches!(entry, AgentThreadEntry::UserMessage(message)
-                                if matches!(&message.identity, MessageIdentity::Keyed(id) if id == &receipt.message_id))
-                        });
-                        SubmissionState::Accepted { receipt: receipt.clone(), echoed }
+                        let echoed = this
+                            .keyed_message_locations
+                            .contains_key(&(MessageKind::User, receipt.message_id.clone()));
+                        SubmissionState::Accepted {
+                            receipt: receipt.clone(),
+                            echoed,
+                        }
                     }
                     Ok(Some(SubmissionResponse::LegacyCompleted(_))) => SubmissionState::Completed,
                     Ok(None) => SubmissionState::Cancelled,
@@ -5485,18 +5492,14 @@ impl AcpThread {
                 _ => None,
             }
         }
-        let mut session_messages =
-            self.entries
-                .iter()
-                .enumerate()
-                .filter_map(|(entry_ix, entry)| match entry {
-                    AgentThreadEntry::SessionMessage(view) => Some((entry_ix, view)),
-                    _ => None,
-                });
         if let Some(reference) = reference {
-            let (entry_ix, view) = session_messages.find(
-                |(_, view)| matches!(&view.identity, MessageIdentity::Keyed(id) if id == reference),
-            )?;
+            let entry_ix = self
+                .keyed_message_locations
+                .get(&(MessageKind::Session, reference.clone()))?
+                .entry_index();
+            let AgentThreadEntry::SessionMessage(view) = self.entries.get(entry_ix)? else {
+                return None;
+            };
             let (participant, back_reference) =
                 other_view(view, own_session_id, message_is_outgoing)?;
             (participant.is_none_or(|participant| participant == message_session_id)
@@ -5505,12 +5508,18 @@ impl AcpThread {
         } else {
             // The view's reference is a message ID in `message_session_id`'s transcript, so
             // it only identifies `message` when that participant is known.
-            session_messages.find_map(|(entry_ix, view)| {
-                let (participant, back_reference) =
-                    other_view(view, own_session_id, message_is_outgoing)?;
-                (participant == Some(message_session_id) && back_reference == Some(message_id))
-                    .then_some(entry_ix)
-            })
+            self.entries
+                .iter()
+                .enumerate()
+                .find_map(|(entry_ix, entry)| {
+                    let AgentThreadEntry::SessionMessage(view) = entry else {
+                        return None;
+                    };
+                    let (participant, back_reference) =
+                        other_view(view, own_session_id, message_is_outgoing)?;
+                    (participant == Some(message_session_id) && back_reference == Some(message_id))
+                        .then_some(entry_ix)
+                })
         }
     }
 
@@ -5669,41 +5678,15 @@ impl AcpThread {
         id: acp_v2::MessageId,
         cx: &mut Context<Self>,
     ) -> Result<MessageLocation> {
-        // Scan the authoritative records so rewind and refusal need no secondary
-        // index maintenance. Most chunks target the last record.
-        let identity = MessageIdentity::Keyed(id);
-        for (entry_index, entry) in self.entries.iter().enumerate().rev() {
-            let found = match entry {
-                AgentThreadEntry::UserMessage(message)
-                    if kind == MessageKind::User && message.identity == identity =>
-                {
-                    Some(MessageLocation::User { entry_index })
-                }
-                AgentThreadEntry::SessionMessage(message)
-                    if kind == MessageKind::Session && message.identity == identity =>
-                {
-                    Some(MessageLocation::Session { entry_index })
-                }
-                AgentThreadEntry::AssistantMessage(message) => message
-                    .chunks
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, chunk)| chunk.kind() == kind && chunk.identity() == &identity)
-                    .map(|(chunk_index, _)| MessageLocation::Assistant {
-                        entry_index,
-                        chunk_index,
-                    }),
-                _ => None,
-            };
-            if let Some(location) = found {
-                return Ok(location);
-            }
+        let key = (kind, id);
+        if let Some(&location) = self.keyed_message_locations.get(&key) {
+            return Ok(location);
         }
 
         self.flush_streaming_text(cx);
         let entry_index = self.entries.len();
-        match kind {
+        let identity = MessageIdentity::Keyed(key.1.clone());
+        let location = match kind {
             MessageKind::User => {
                 self.entries
                     .push(AgentThreadEntry::UserMessage(UserMessage {
@@ -5714,7 +5697,7 @@ impl AcpThread {
                         content: MessageContent::default(),
                         indented: false,
                     }));
-                Ok(MessageLocation::User { entry_index })
+                MessageLocation::User { entry_index }
             }
             MessageKind::Session => {
                 self.entries
@@ -5727,7 +5710,7 @@ impl AcpThread {
                         meta: None,
                         content: MessageContent::default(),
                     }));
-                Ok(MessageLocation::Session { entry_index })
+                MessageLocation::Session { entry_index }
             }
             MessageKind::Assistant | MessageKind::Thought => {
                 let chunk = if kind == MessageKind::Thought {
@@ -5749,10 +5732,10 @@ impl AcpThread {
                 {
                     let chunk_index = message.chunks.len();
                     message.chunks.push(chunk);
-                    Ok(MessageLocation::Assistant {
+                    MessageLocation::Assistant {
                         entry_index: entry_index - 1,
                         chunk_index,
-                    })
+                    }
                 } else {
                     self.entries
                         .push(AgentThreadEntry::AssistantMessage(AssistantMessage {
@@ -5760,13 +5743,15 @@ impl AcpThread {
                             indented: false,
                             is_subagent_output: false,
                         }));
-                    Ok(MessageLocation::Assistant {
+                    MessageLocation::Assistant {
                         entry_index,
                         chunk_index: 0,
-                    })
+                    }
                 }
             }
-        }
+        };
+        self.keyed_message_locations.insert(key, location);
+        Ok(location)
     }
 
     fn emit_message_update(
@@ -6152,20 +6137,45 @@ impl AcpThread {
 
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
+        if let AgentThreadEntry::ToolCall(call) = &entry {
+            self.tool_call_indices
+                .insert(call.id.clone(), self.entries.len());
+        }
         self.entries.push(entry);
         cx.emit(AcpThreadEvent::NewEntry);
     }
 
     fn truncate_entries(&mut self, index: usize, cx: &mut Context<Self>) {
-        let removed_requests = self
-            .entries
-            .iter()
-            .skip(index)
-            .filter_map(|entry| match entry {
-                AgentThreadEntry::ToolCall(call) => call.authorization_id(),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut removed_requests = Vec::new();
+        for entry in self.entries.iter().skip(index) {
+            match entry {
+                AgentThreadEntry::ToolCall(call) => {
+                    self.tool_call_indices.remove(&call.id);
+                    removed_requests.extend(call.authorization_id());
+                }
+                AgentThreadEntry::UserMessage(message) => {
+                    if let MessageIdentity::Keyed(id) = &message.identity {
+                        self.keyed_message_locations
+                            .remove(&(MessageKind::User, id.clone()));
+                    }
+                }
+                AgentThreadEntry::SessionMessage(message) => {
+                    if let MessageIdentity::Keyed(id) = &message.identity {
+                        self.keyed_message_locations
+                            .remove(&(MessageKind::Session, id.clone()));
+                    }
+                }
+                AgentThreadEntry::AssistantMessage(message) => {
+                    for chunk in &message.chunks {
+                        if let MessageIdentity::Keyed(id) = chunk.identity() {
+                            self.keyed_message_locations
+                                .remove(&(chunk.kind(), id.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         self.entries.truncate(index);
         for id in removed_requests {
             self.resolve_permission_request(id, RequestPermissionOutcome::Cancelled, cx);
@@ -6745,53 +6755,23 @@ impl AcpThread {
     }
 
     fn index_for_tool_call(&self, id: &acp_v2::ToolCallId) -> Option<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, entry)| {
-                if let AgentThreadEntry::ToolCall(tool_call) = entry
-                    && &tool_call.id == id
-                {
-                    Some(index)
-                } else {
-                    None
-                }
-            })
+        self.tool_call_indices.get(id).copied()
     }
 
     fn tool_call_mut(&mut self, id: &acp_v2::ToolCallId) -> Option<(usize, &mut ToolCall)> {
-        // The tool call we are looking for is typically the last one, or very close to the end.
-        // At the moment, it doesn't seem like a hashmap would be a good fit for this use case.
-        self.entries
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find_map(|(index, tool_call)| {
-                if let AgentThreadEntry::ToolCall(tool_call) = tool_call
-                    && &tool_call.id == id
-                {
-                    Some((index, tool_call))
-                } else {
-                    None
-                }
-            })
+        let index = self.index_for_tool_call(id)?;
+        match self.entries.get_mut(index)? {
+            AgentThreadEntry::ToolCall(tool_call) => Some((index, tool_call)),
+            _ => None,
+        }
     }
 
     pub fn tool_call(&self, id: &acp_v2::ToolCallId) -> Option<(usize, &ToolCall)> {
-        self.entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, tool_call)| {
-                if let AgentThreadEntry::ToolCall(tool_call) = tool_call
-                    && &tool_call.id == id
-                {
-                    Some((index, tool_call))
-                } else {
-                    None
-                }
-            })
+        let index = self.index_for_tool_call(id)?;
+        match self.entries.get(index)? {
+            AgentThreadEntry::ToolCall(tool_call) => Some((index, tool_call)),
+            _ => None,
+        }
     }
 
     /// The latest tool call that ran the subagent `session_id`. A resumed subagent has one
@@ -6812,11 +6792,14 @@ impl AcpThread {
     }
 
     pub fn resolve_locations(&mut self, id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
-        let project = self.project.clone();
-        let should_update_agent_location = self.parent_session_id.is_none();
-        let Some((_, tool_call)) = self.tool_call_mut(&id) else {
+        let Some((_, tool_call)) = self.tool_call(&id) else {
             return;
         };
+        if tool_call.locations.is_empty() && tool_call.resolved_locations.is_empty() {
+            return;
+        }
+        let project = self.project.clone();
+        let should_update_agent_location = self.parent_session_id.is_none();
         let expected_locations = tool_call.locations.clone();
         let task = tool_call.resolve_locations(project, cx);
         cx.spawn(async move |this, cx| {

@@ -51,7 +51,7 @@ use acp_thread::{AcpThread, LoadError, TerminalProviderEvent};
 use terminal::TerminalBuilder;
 use terminal::terminal_settings::{AlternateScroll, CursorShape};
 
-use crate::{CURSOR_ID, GEMINI_ID};
+use crate::{CODEX_ID, CURSOR_ID, GEMINI_ID};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
@@ -965,9 +965,9 @@ impl AcpConnection {
         self.agent_capabilities.session_capabilities.close.is_some()
     }
 
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
+    /// Codex ships initial configuration support. Other agents opt in through the ACP beta flag.
     fn agent_supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
+        (self.id.as_ref() == CODEX_ID || cx.has_flag::<AcpBetaFeatureFlag>())
             && self
                 .agent_capabilities
                 .session_capabilities
@@ -1545,7 +1545,7 @@ impl AgentConnection for AcpConnection {
 
             cx.update(|cx| {
                 self.register_session(
-                    session_id,
+                    session_id.clone(),
                     &thread,
                     None,
                     modes,
@@ -1558,6 +1558,17 @@ impl AgentConnection for AcpConnection {
             registered
                 .send(())
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
+            if self.id.as_ref() == CODEX_ID {
+                // The UI restores saved draft choices after session creation.
+                let defaults = self
+                    .sessions
+                    .borrow_mut()
+                    .get_mut(&session_id)
+                    .and_then(|session| session.default_config_task.take());
+                if let Some(defaults) = defaults {
+                    defaults.await;
+                }
+            }
             Ok(thread)
         })
     }
@@ -1592,35 +1603,7 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        if !self.agent_capabilities.load_session {
-            return Task::ready(Err(anyhow!(LoadError::Other(
-                "Loading sessions is not supported by this agent.".into()
-            ))));
-        }
-
-        let mcp_servers = mcp_servers_for_project(&project, cx);
-        self.open_or_create_session(
-            session_id,
-            project,
-            work_dirs,
-            title,
-            true,
-            move |connection, session_id, directories, applied| {
-                Box::pin(async move {
-                    let response = ordered_response(
-                        &connection,
-                        directories.into_load_session_request(session_id.clone(), mcp_servers),
-                        applied,
-                    )
-                    .await?;
-                    Ok(SessionConfigResponse {
-                        modes: response.modes,
-                        config_options: response.config_options,
-                    })
-                })
-            },
-            cx,
-        )
+        self.open_session_with_config(session_id, project, work_dirs, title, true, Vec::new(), cx)
     }
 
     fn resume_session(
@@ -1631,36 +1614,78 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        if self
-            .agent_capabilities
-            .session_capabilities
-            .resume
-            .is_none()
-        {
+        self.open_session_with_config(session_id, project, work_dirs, title, false, Vec::new(), cx)
+    }
+
+    fn open_session_with_config(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replay_history: bool,
+        config_options: Vec<acp_v2::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        if replay_history && !self.supports_load_session() {
+            return Task::ready(Err(anyhow!(LoadError::Other(
+                "Loading sessions is not supported by this agent.".into()
+            ))));
+        }
+        if !replay_history && !self.supports_resume_session() {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Resuming sessions is not supported by this agent.".into()
             ))));
         }
 
+        let config_options: Vec<_> = if !config_options.is_empty()
+            && self.agent_supports_initial_config_options(cx)
+        {
+            config_options
+                .into_iter()
+                .filter_map(|option| {
+                    let value = acp_thread::config_options::value_to_v1(option.value).log_err()?;
+                    Some(acp::InitialSessionConfigOption::new(
+                        option.config_id.0,
+                        value,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mcp_servers = mcp_servers_for_project(&project, cx);
         self.open_or_create_session(
             session_id,
             project,
             work_dirs,
             title,
-            false,
+            replay_history,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
-                    let response = ordered_response(
-                        &connection,
-                        directories.into_resume_session_request(session_id.clone(), mcp_servers),
-                        applied,
-                    )
-                    .await?;
-                    Ok(SessionConfigResponse {
-                        modes: response.modes,
-                        config_options: response.config_options,
-                    })
+                    if replay_history {
+                        let mut request =
+                            directories.into_load_session_request(session_id, mcp_servers);
+                        if !config_options.is_empty() {
+                            request = request.config_options(config_options);
+                        }
+                        let response = ordered_response(&connection, request, applied).await?;
+                        Ok(SessionConfigResponse {
+                            modes: response.modes,
+                            config_options: response.config_options,
+                        })
+                    } else {
+                        let mut request =
+                            directories.into_resume_session_request(session_id, mcp_servers);
+                        if !config_options.is_empty() {
+                            request = request.config_options(config_options);
+                        }
+                        let response = ordered_response(&connection, request, applied).await?;
+                        Ok(SessionConfigResponse {
+                            modes: response.modes,
+                            config_options: response.config_options,
+                        })
+                    }
                 })
             },
             cx,

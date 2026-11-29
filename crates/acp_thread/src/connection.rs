@@ -195,6 +195,23 @@ pub trait AgentConnection {
         )))
     }
 
+    fn open_session_with_config(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        replay_history: bool,
+        _config_options: Vec<acp_v2::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        if replay_history {
+            self.load_session(session_id, project, work_dirs, title, cx)
+        } else {
+            self.resume_session(session_id, project, work_dirs, title, cx)
+        }
+    }
+
     /// Whether this agent supports showing session history.
     fn supports_session_history(&self) -> bool {
         self.supports_load_session() || self.supports_resume_session()
