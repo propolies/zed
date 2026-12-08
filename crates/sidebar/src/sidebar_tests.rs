@@ -5690,14 +5690,19 @@ async fn test_dock_command_activity_stays_on_its_thread(cx: &mut TestAppContext)
     use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let directory = tempfile::tempdir().unwrap();
     #[cfg(windows)]
     let (shell, args, command) = (
         "cmd.exe",
         vec!["/d".into(), "/q".into()],
-        "cmd.exe /d /q /c \"set /p answer=\"\r",
+        "cmd.exe /d /q /c \"set /p answer= && echo done>finished.txt\"\r",
     );
     #[cfg(unix)]
-    let (shell, args, command) = ("/bin/sh", vec!["-i".into()], "/bin/sh -c 'read answer'\r");
+    let (shell, args, command) = (
+        "/bin/sh",
+        vec!["-i".into()],
+        "/bin/sh -c 'read answer && echo done > finished.txt'\r",
+    );
     cx.update_global::<SettingsStore, _>(|store, cx| {
         store.update_user_settings(cx, |settings| {
             settings.terminal.get_or_insert_default().project.shell =
@@ -5724,7 +5729,7 @@ async fn test_dock_command_activity_stays_on_its_thread(cx: &mut TestAppContext)
         TerminalPanel::open_terminal(
             workspace,
             &workspace::OpenTerminal {
-                working_directory: std::env::temp_dir(),
+                working_directory: directory.path().to_owned(),
                 ..Default::default()
             },
             window,
@@ -5785,10 +5790,17 @@ async fn test_dock_command_activity_stays_on_its_thread(cx: &mut TestAppContext)
         });
         if running {
             panel.update(cx, |panel, cx| {
-                panel.stop_running_terminals(AgentPanelEntryId::Thread(owner), cx);
+                let owner = AgentPanelEntryId::Thread(owner);
+                assert!(!panel.has_running_dev_servers(owner, cx));
+                panel.stop_dev_servers(owner, cx);
             });
+            terminal.update(cx, |terminal, cx| terminal.input(b"done\r".as_slice(), cx));
         }
     }
+    assert!(
+        directory.path().join("finished.txt").is_file(),
+        "the shell command should finish on its own"
+    );
 }
 
 #[gpui::test]
@@ -5848,8 +5860,39 @@ Start-Sleep -Seconds 60
     let dock = workspace.update_in(cx, |ws, window, cx| {
         let dock = cx.new(|cx| TerminalPanel::new(ws, window, cx));
         ws.add_panel(dock.clone(), window, cx);
+        TerminalPanel::open_terminal(
+            ws,
+            &workspace::OpenTerminal {
+                working_directory: directory.path().to_owned(),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
         dock
     });
+    let active_tab = |cx: &mut VisualTestContext| {
+        dock.read_with(cx, |dock, cx| {
+            dock.panes()
+                .iter()
+                .find_map(|pane| pane.read(cx).active_item())
+                .map(|item| item.item_id())
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let shell_tab = loop {
+        if let Some(tab) = active_tab(cx) {
+            break tab;
+        }
+        assert!(Instant::now() < deadline, "shell did not open");
+        cx.executor().timer(Duration::from_millis(50)).await;
+    };
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<TerminalPanel>(window, cx)
+    });
+    focus_sidebar(&sidebar, cx);
+    let original_focus =
+        cx.update(|window, cx| window.focused(cx).expect("a focused workspace item"));
     let owner = AgentPanelEntryId::Thread(ThreadId::new());
     let other = AgentPanelEntryId::Thread(ThreadId::new());
     let start = |owner, directory: &Path, cx: &mut VisualTestContext| {
@@ -5884,19 +5927,46 @@ Start-Sleep -Seconds 60
         }
     }
     start(owner, directory.path(), cx);
-    let terminals = dock.read_with(cx, |dock, cx| {
-        dock.panes()
-            .iter()
-            .flat_map(|pane| pane.read(cx).items())
-            .filter_map(|item| item.downcast::<TerminalView>())
-            .map(|view| view.read(cx).terminal().entity_id())
-            .collect::<Vec<_>>()
-    });
+    let server_tabs = |cx: &mut VisualTestContext| {
+        dock.read_with(cx, |dock, cx| {
+            dock.panes()
+                .iter()
+                .flat_map(|pane| pane.read(cx).items_of_type::<TerminalView>())
+                .filter_map(|view| {
+                    let terminal = view.read(cx).terminal();
+                    let task = &terminal.read(cx).task()?.spawned_task;
+                    Some((
+                        view.entity_id(),
+                        task.cwd.clone()?,
+                        task.label.clone(),
+                        terminal.entity_id(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let terminals = server_tabs(cx);
     assert_eq!(terminals.len(), 4);
     assert!(project.read_with(cx, |project, _| {
-        terminals.iter().all(|id| project.is_terminal_running(*id))
+        terminals
+            .iter()
+            .all(|(_, _, _, id)| project.is_terminal_running(*id))
     }));
-    panel.update(cx, |panel, cx| panel.stop_running_terminals(owner, cx));
+    for path in [directory.path(), other_directory.path()] {
+        for title in ["Client", "Server"] {
+            assert!(
+                terminals
+                    .iter()
+                    .any(|(_, cwd, label, _)| cwd == path && label == title)
+            );
+        }
+    }
+    assert_eq!(active_tab(cx), Some(shell_tab));
+    assert!(!workspace.read_with(cx, |workspace, cx| {
+        workspace.bottom_dock().read(cx).is_open()
+    }));
+    cx.update(|window, _| assert!(original_focus.is_focused(window)));
+    panel.update(cx, |panel, cx| panel.stop_dev_servers(owner, cx));
     let deadline = Instant::now() + Duration::from_secs(10);
     while panel.read_with(cx, |panel, cx| {
         panel
@@ -5930,7 +6000,40 @@ Start-Sleep -Seconds 60
             "the other thread's server stopped"
         );
     }
-    panel.update(cx, |panel, cx| panel.stop_running_terminals(other, cx));
+    assert_eq!(server_tabs(cx), terminals);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<TerminalPanel>(window, cx)
+    });
+    start(owner, directory.path(), cx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let restarted = server_tabs(cx);
+        assert_eq!(restarted.len(), 4);
+        let mut restarted_count = 0;
+        for (before, after) in terminals.iter().zip(&restarted) {
+            let (tab, cwd, label, process) = before;
+            let (new_tab, new_cwd, new_label, new_process) = after;
+            assert_eq!((tab, cwd, label), (new_tab, new_cwd, new_label));
+            if cwd == directory.path() {
+                restarted_count += usize::from(process != new_process);
+            } else {
+                assert_eq!(process, new_process);
+            }
+        }
+        if restarted_count == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stopped servers did not restart"
+        );
+        cx.executor().timer(Duration::from_millis(50)).await;
+    }
+    assert_eq!(active_tab(cx), Some(shell_tab));
+    panel.update(cx, |panel, cx| {
+        panel.stop_dev_servers(owner, cx);
+        panel.stop_dev_servers(other, cx);
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     while project.read_with(cx, |project, _| project.has_running_terminals()) {
         assert!(Instant::now() < deadline, "dev servers did not stop");

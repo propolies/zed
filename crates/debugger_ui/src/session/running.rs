@@ -1371,6 +1371,7 @@ impl RunningState {
             cwd,
             env: envs,
             use_new_terminal: true,
+            dedicated_terminal: false,
             allow_concurrent_runs: true,
             reveal: task::RevealStrategy::NoFocus,
             reveal_target: task::RevealTarget::Dock,

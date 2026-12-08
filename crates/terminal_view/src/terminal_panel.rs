@@ -680,7 +680,7 @@ impl TerminalPanel {
             return self.spawn_in_new_terminal(task, window, cx);
         }
 
-        let mut terminals_for_task = self.terminals_for_task(&task.full_label, cx);
+        let mut terminals_for_task = self.terminals_for_task(&task, cx);
         let Some(existing) = terminals_for_task.pop() else {
             return self.spawn_in_new_terminal(task, window, cx);
         };
@@ -794,7 +794,7 @@ impl TerminalPanel {
 
     fn terminals_for_task(
         &self,
-        label: &str,
+        task: &SpawnInTerminal,
         cx: &mut App,
     ) -> Vec<(usize, Entity<Pane>, Entity<TerminalView>)> {
         let Some(workspace) = self.workspace.upgrade() else {
@@ -807,12 +807,14 @@ impl TerminalPanel {
                 .enumerate()
                 .filter_map(|(index, item)| Some((index, item.act_as::<TerminalView>(cx)?)))
                 .filter_map(|(index, terminal_view)| {
-                    let task_state = terminal_view.read(cx).terminal().read(cx).task()?;
-                    if &task_state.spawned_task.full_label == label {
-                        Some((index, terminal_view))
+                    let terminal = terminal_view.read(cx).terminal().read(cx);
+                    let existing = &terminal.task()?.spawned_task;
+                    let matches = if task.dedicated_terminal || existing.dedicated_terminal {
+                        task.id == existing.id
                     } else {
-                        None
-                    }
+                        task.full_label == existing.full_label
+                    };
+                    matches.then_some((index, terminal_view))
                 })
                 .map(move |(index, terminal_view)| (index, pane.clone(), terminal_view))
         };
@@ -901,6 +903,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
+        let background_tab = task.dedicated_terminal && reveal_strategy == RevealStrategy::Never;
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
                 anyhow::bail!("terminal not yet supported for remote projects");
@@ -936,7 +939,15 @@ impl TerminalPanel {
                 }
 
                 pane.update(cx, |pane, cx| {
-                    pane.add_item(terminal_view, true, take_focus, None, window, cx);
+                    pane.add_item_inner(
+                        terminal_view,
+                        !background_tab,
+                        take_focus,
+                        !background_tab || pane.items_len() == 0,
+                        background_tab.then_some(pane.items_len()),
+                        window,
+                        cx,
+                    );
                 });
 
                 terminal.downgrade()

@@ -2462,6 +2462,7 @@ impl ShellExec {
                     cwd,
                     env: HashMap::default(),
                     use_new_terminal: true,
+                    dedicated_terminal: false,
                     allow_concurrent_runs: true,
                     reveal: RevealStrategy::NoFocus,
                     reveal_target: RevealTarget::Dock,

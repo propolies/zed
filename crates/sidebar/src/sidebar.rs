@@ -7095,31 +7095,30 @@ impl Sidebar {
         owner: AgentPanelEntryId,
         workspace: &ThreadEntryWorkspace,
         cwd: Option<PathBuf>,
-        running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let panel = match workspace {
+            ThreadEntryWorkspace::Open(workspace) => workspace.read(cx).panel::<AgentPanel>(cx),
+            ThreadEntryWorkspace::Closed { .. } => None,
+        };
         h_flex()
             .gap_0p5()
-            .when(running, |buttons| {
-                let workspace = workspace.clone();
-                buttons.child(
-                    IconButton::new(("stop-running-terminals", ix), IconName::Stop)
-                        .icon_size(IconSize::Small)
-                        .icon_color(Color::Info)
-                        .style(ButtonStyle::Tinted(TintColor::Accent))
-                        .tooltip(Tooltip::text("Stop Running Terminals"))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            if let ThreadEntryWorkspace::Open(workspace) = &workspace
-                                && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-                            {
-                                panel.update(cx, |panel, cx| {
-                                    panel.stop_running_terminals(owner, cx)
-                                });
-                            }
-                        })),
-                )
-            })
+            .when_some(
+                panel.filter(|panel| panel.read(cx).has_running_dev_servers(owner, cx)),
+                |buttons, panel| {
+                    buttons.child(
+                        IconButton::new(("stop-dev-servers", ix), IconName::Stop)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Info)
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .tooltip(Tooltip::text("Stop Dev Servers"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                panel.update(cx, |panel, cx| panel.stop_dev_servers(owner, cx));
+                            })),
+                    )
+                },
+            )
             .child(
                 IconButton::new(("start-dev-servers", ix), IconName::PlayOutlined)
                     .icon_size(IconSize::Small)
@@ -7407,7 +7406,6 @@ impl Sidebar {
                             AgentPanelEntryId::Thread(thread_id_for_actions),
                             &thread_workspace,
                             metadata.folder_paths().paths().first().cloned(),
-                            has_running_terminal,
                             cx,
                         ))
                         .when(grouped && can_request_stop, |this| {
@@ -7667,7 +7665,6 @@ impl Sidebar {
                                 .working_directory
                                 .clone()
                                 .or_else(|| metadata.folder_paths().paths().first().cloned()),
-                            terminal.is_running,
                             cx,
                         ))
                         .child(

@@ -58,6 +58,8 @@ pub struct SpawnInTerminal {
     pub env: HashMap<String, String>,
     /// Whether to use a new terminal tab or reuse the existing one to spawn the process.
     pub use_new_terminal: bool,
+    /// Reserve the tab for this task ID when matching terminals for reuse.
+    pub dedicated_terminal: bool,
     /// Whether to allow multiple instances of the same task to be run, or rather wait for the existing ones to finish.
     pub allow_concurrent_runs: bool,
     /// What to do with the terminal pane and tab, after the command was started.

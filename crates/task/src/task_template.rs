@@ -290,6 +290,7 @@ impl TaskTemplate {
                 args: args_with_substitutions,
                 env,
                 use_new_terminal: self.use_new_terminal,
+                dedicated_terminal: false,
                 allow_concurrent_runs: self.allow_concurrent_runs,
                 reveal: self.reveal,
                 reveal_target: self.reveal_target,

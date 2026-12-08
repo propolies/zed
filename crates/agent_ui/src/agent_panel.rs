@@ -222,6 +222,11 @@ pub enum AgentPanelEntryId {
     Terminal(TerminalId),
 }
 
+struct DockTerminalOwner {
+    entry: AgentPanelEntryId,
+    dev_server_package: Option<&'static str>,
+}
+
 impl TerminalId {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_new() -> Self {
@@ -1246,7 +1251,7 @@ pub struct AgentPanel {
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
-    dock_terminal_owners: HashMap<WeakEntity<terminal::Terminal>, AgentPanelEntryId>,
+    dock_terminal_owners: HashMap<WeakEntity<terminal::Terminal>, DockTerminalOwner>,
     pending_dev_servers: HashMap<(AgentPanelEntryId, &'static str), bool>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
@@ -3517,6 +3522,15 @@ impl AgentPanel {
         terminal: &Entity<terminal::Terminal>,
         cx: &mut Context<Self>,
     ) {
+        // A dedicated task belongs to the entry that launched it, even when
+        // someone sends input to its terminal from another thread.
+        if self
+            .dock_terminal_owners
+            .get(&terminal.downgrade())
+            .is_some_and(|owner| owner.dev_server_package.is_some())
+        {
+            return;
+        }
         let Some(dock) = self
             .workspace
             .upgrade()
@@ -3546,7 +3560,14 @@ impl AgentPanel {
                 Some(AgentPanelEntryId::Thread(stored_id.unwrap_or(thread_id)))
             });
         if let Some(owner) = owner {
-            self.set_dock_terminal_owner(terminal, owner, cx);
+            self.set_dock_terminal_owner(
+                terminal,
+                DockTerminalOwner {
+                    entry: owner,
+                    dev_server_package: None,
+                },
+                cx,
+            );
         } else {
             self.dock_terminal_owners.remove(&terminal.downgrade());
         }
@@ -3555,7 +3576,7 @@ impl AgentPanel {
     fn set_dock_terminal_owner(
         &mut self,
         terminal: &Entity<terminal::Terminal>,
-        owner: AgentPanelEntryId,
+        owner: DockTerminalOwner,
         cx: &mut Context<Self>,
     ) {
         let weak = terminal.downgrade();
@@ -3581,38 +3602,40 @@ impl AgentPanel {
             .filter_map(move |(terminal, owner)| {
                 project
                     .is_terminal_running(terminal.entity_id())
-                    .then_some(*owner)
+                    .then_some(owner.entry)
             })
             .chain(self.pending_dev_servers.keys().map(|(owner, _)| *owner))
     }
 
-    pub fn stop_running_terminals(&mut self, owner: AgentPanelEntryId, cx: &mut Context<Self>) {
+    fn running_dev_servers<'a>(
+        &'a self,
+        owner: AgentPanelEntryId,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'static str, Entity<terminal::Terminal>)> + 'a {
+        let project = self.project.read(cx);
+        self.dock_terminal_owners
+            .iter()
+            .filter(move |(terminal, entry)| {
+                entry.entry == owner && project.is_terminal_running(terminal.entity_id())
+            })
+            .filter_map(|(terminal, entry)| Some((entry.dev_server_package?, terminal.upgrade()?)))
+    }
+
+    pub fn has_running_dev_servers(&self, owner: AgentPanelEntryId, cx: &App) -> bool {
+        self.pending_dev_servers
+            .keys()
+            .any(|(entry, _)| *entry == owner)
+            || self.running_dev_servers(owner, cx).next().is_some()
+    }
+
+    pub fn stop_dev_servers(&mut self, owner: AgentPanelEntryId, cx: &mut Context<Self>) {
         for ((pending_owner, _), stop_requested) in &mut self.pending_dev_servers {
             if *pending_owner == owner {
                 *stop_requested = true;
             }
         }
-        let agent_terminal = match owner {
-            AgentPanelEntryId::Terminal(id) => self
-                .terminals
-                .get(&id)
-                .map(|entry| entry.view.read(cx).terminal().clone()),
-            AgentPanelEntryId::Thread(_) => None,
-        };
-        for terminal in self
-            .dock_terminal_owners
-            .iter()
-            .filter(|(_, entry)| **entry == owner)
-            .filter_map(|(terminal, _)| terminal.upgrade())
-            .chain(agent_terminal)
-        {
-            if self
-                .project
-                .read(cx)
-                .is_terminal_running(terminal.entity_id())
-            {
-                self.stop_terminal(&terminal, cx);
-            }
+        for (_, terminal) in self.running_dev_servers(owner, cx).collect::<Vec<_>>() {
+            self.stop_terminal(&terminal, cx);
         }
     }
 
@@ -3644,33 +3667,25 @@ impl AgentPanel {
             });
             return;
         };
-        for package in ["client", "server"] {
+        for (package, title) in [("client", "Client"), ("server", "Server")] {
             let key = (owner, package);
-            let id = task::TaskId(format!("dev-server-{owner:?}-{package}"));
             if self.pending_dev_servers.contains_key(&key)
-                || self.dock_terminal_owners.iter().any(|(terminal, entry)| {
-                    *entry == owner
-                        && terminal.upgrade().is_some_and(|terminal| {
-                            terminal.read(cx).task().is_some_and(|task| {
-                                task.status == terminal::TaskStatus::Running
-                                    && task.spawned_task.id == id
-                            })
-                        })
-                })
+                || self
+                    .running_dev_servers(owner, cx)
+                    .any(|(running_package, _)| running_package == package)
             {
                 continue;
             }
-            let label = format!("pnpm --filter {package} dev");
             let task = task::SpawnInTerminal {
-                id,
+                id: task::TaskId(format!("dev-server-{owner:?}-{package}")),
                 command: Some("pnpm".into()),
                 args: vec!["--filter".into(), package.into(), "dev".into()],
-                full_label: label.clone(),
-                command_label: label.clone(),
-                label,
+                full_label: title.into(),
+                command_label: format!("pnpm --filter {package} dev"),
+                label: title.into(),
                 cwd: cwd.clone(),
-                reveal: task::RevealStrategy::NoFocus,
-                use_new_terminal: true,
+                reveal: task::RevealStrategy::Never,
+                dedicated_terminal: true,
                 allow_concurrent_runs: true,
                 show_summary: true,
                 ..Default::default()
@@ -3685,7 +3700,14 @@ impl AgentPanel {
                     let terminal = result
                         .with_context(|| format!("Failed to start the {package} dev server"))?;
                     if let Some(terminal) = terminal.upgrade() {
-                        panel.set_dock_terminal_owner(&terminal, owner, cx);
+                        panel.set_dock_terminal_owner(
+                            &terminal,
+                            DockTerminalOwner {
+                                entry: owner,
+                                dev_server_package: Some(package),
+                            },
+                            cx,
+                        );
                         if stop_requested {
                             panel.stop_terminal(&terminal, cx);
                         }
