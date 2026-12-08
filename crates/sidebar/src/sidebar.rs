@@ -70,7 +70,9 @@ use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
     ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    ToggleWorkspaceSidebar, Workspace,
+    notifications::{NotificationId, NotifyTaskExt as _},
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -5513,8 +5515,25 @@ impl Sidebar {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Entity<Workspace>, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let open = self.open_entry_workspace(folder_paths, project_group_key, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let workspace = open.await?;
+            Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
+            this.update_in(cx, |this, window, cx| then(this, workspace, window, cx))?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn open_entry_workspace(
+        &self,
+        folder_paths: PathList,
+        project_group_key: ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Entity<Workspace>>> {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
+            return Task::ready(Err(anyhow::anyhow!("The workspace window has closed")));
         };
 
         let host = project_group_key.host().cloned();
@@ -5535,16 +5554,11 @@ impl Sidebar {
             )
         });
 
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let result = open_task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-            let workspace = result?;
-            Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
-
-            this.update_in(cx, |this, window, cx| then(this, workspace, window, cx))?;
-            anyhow::Ok(())
+            result
         })
-        .detach_and_log_err(cx);
     }
 
     fn close_terminal(
@@ -7030,6 +7044,96 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn start_dev_servers(
+        &mut self,
+        owner: AgentPanelEntryId,
+        workspace: &ThreadEntryWorkspace,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        let open = match workspace {
+            ThreadEntryWorkspace::Open(workspace) => Task::ready(Ok(workspace.clone())),
+            ThreadEntryWorkspace::Closed {
+                folder_paths,
+                project_group_key,
+            } => self.open_entry_workspace(
+                folder_paths.clone(),
+                project_group_key.clone(),
+                window,
+                cx,
+            ),
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let workspace = open.await?;
+            let panel =
+                match workspace.read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx)) {
+                    Some(panel) => panel,
+                    None => {
+                        let loaded = AgentPanel::load(workspace.downgrade(), cx.clone()).await?;
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
+                                workspace.add_panel(loaded.clone(), window, cx);
+                                loaded
+                            })
+                        })?
+                    }
+                };
+            panel.update_in(cx, |panel, window, cx| {
+                panel.start_dev_servers(owner, cwd, window, cx)
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_notify_err(active_workspace.downgrade(), window, cx);
+    }
+
+    fn terminal_action_buttons(
+        ix: usize,
+        owner: AgentPanelEntryId,
+        workspace: &ThreadEntryWorkspace,
+        cwd: Option<PathBuf>,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .gap_0p5()
+            .when(running, |buttons| {
+                let workspace = workspace.clone();
+                buttons.child(
+                    IconButton::new(("stop-running-terminals", ix), IconName::Stop)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Info)
+                        .style(ButtonStyle::Tinted(TintColor::Accent))
+                        .tooltip(Tooltip::text("Stop Running Terminals"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            if let ThreadEntryWorkspace::Open(workspace) = &workspace
+                                && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+                            {
+                                panel.update(cx, |panel, cx| {
+                                    panel.stop_running_terminals(owner, cx)
+                                });
+                            }
+                        })),
+                )
+            })
+            .child(
+                IconButton::new(("start-dev-servers", ix), IconName::PlayOutlined)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Start Dev Servers"))
+                    .on_click({
+                        let workspace = workspace.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_dev_servers(owner, &workspace, cwd.clone(), window, cx);
+                        })
+                    }),
+            )
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -7298,6 +7402,14 @@ impl Sidebar {
                     h_flex()
                         .gap_0p5()
                         .when_some(contextual_action, |this, action| this.child(action))
+                        .child(Self::terminal_action_buttons(
+                            ix,
+                            AgentPanelEntryId::Thread(thread_id_for_actions),
+                            &thread_workspace,
+                            metadata.folder_paths().paths().first().cloned(),
+                            has_running_terminal,
+                            cx,
+                        ))
                         .when(grouped && can_request_stop, |this| {
                             this.when_some(session_id_for_delete.clone(), |this, session_id| {
                                 this.child(
@@ -7545,25 +7657,40 @@ impl Sidebar {
             })
             .when(is_hovered && !is_renaming, |this| {
                 this.action_slot(
-                    IconButton::new("close-terminal", IconName::Close)
-                        .hover_background(button_hover_bg)
-                        .active_background(button_active_bg)
-                        .icon_size(IconSize::Small)
-                        .icon_color(Color::Muted)
-                        .tooltip({
-                            let focus_handle = focus_handle.clone();
-                            move |_window, cx| {
-                                Tooltip::for_action_in(
-                                    "Close Terminal",
-                                    &ArchiveSelectedThread,
-                                    &focus_handle,
-                                    cx,
-                                )
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_terminal(&metadata, &workspace, window, cx);
-                        })),
+                    h_flex()
+                        .gap_0p5()
+                        .child(Self::terminal_action_buttons(
+                            ix,
+                            AgentPanelEntryId::Terminal(metadata.terminal_id),
+                            &workspace,
+                            metadata
+                                .working_directory
+                                .clone()
+                                .or_else(|| metadata.folder_paths().paths().first().cloned()),
+                            terminal.is_running,
+                            cx,
+                        ))
+                        .child(
+                            IconButton::new("close-terminal", IconName::Close)
+                                .hover_background(button_hover_bg)
+                                .active_background(button_active_bg)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip({
+                                    let focus_handle = focus_handle.clone();
+                                    move |_window, cx| {
+                                        Tooltip::for_action_in(
+                                            "Close Terminal",
+                                            &ArchiveSelectedThread,
+                                            &focus_handle,
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_terminal(&metadata, &workspace, window, cx);
+                                })),
+                        ),
                 )
             })
             .on_click(cx.listener({

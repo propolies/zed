@@ -216,7 +216,7 @@ fn terminal_program_to_report(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TerminalId(uuid::Uuid);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AgentPanelEntryId {
     Thread(ThreadId),
     Terminal(TerminalId),
@@ -1246,7 +1246,8 @@ pub struct AgentPanel {
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
-    dock_terminal_owners: HashMap<gpui::EntityId, AgentPanelEntryId>,
+    dock_terminal_owners: HashMap<WeakEntity<terminal::Terminal>, AgentPanelEntryId>,
+    pending_dev_servers: HashMap<(AgentPanelEntryId, &'static str), bool>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
@@ -1672,6 +1673,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             dock_terminal_owners: HashMap::default(),
+            pending_dev_servers: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
             test_terminal_spawn_gate: None,
@@ -3530,7 +3532,6 @@ impl AgentPanel {
         }) {
             return;
         }
-        let id = terminal.entity_id();
         let owner = self
             .active_terminal_id()
             .map(AgentPanelEntryId::Terminal)
@@ -3545,14 +3546,28 @@ impl AgentPanel {
                 Some(AgentPanelEntryId::Thread(stored_id.unwrap_or(thread_id)))
             });
         if let Some(owner) = owner {
-            if self.dock_terminal_owners.insert(id, owner).is_none() {
-                cx.observe_release(terminal, move |panel, _, _| {
-                    panel.dock_terminal_owners.remove(&id);
-                })
-                .detach();
-            }
+            self.set_dock_terminal_owner(terminal, owner, cx);
         } else {
-            self.dock_terminal_owners.remove(&id);
+            self.dock_terminal_owners.remove(&terminal.downgrade());
+        }
+    }
+
+    fn set_dock_terminal_owner(
+        &mut self,
+        terminal: &Entity<terminal::Terminal>,
+        owner: AgentPanelEntryId,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = terminal.downgrade();
+        if self
+            .dock_terminal_owners
+            .insert(weak.clone(), owner)
+            .is_none()
+        {
+            cx.observe_release(terminal, move |panel, _, _| {
+                panel.dock_terminal_owners.remove(&weak);
+            })
+            .detach();
         }
     }
 
@@ -3563,7 +3578,124 @@ impl AgentPanel {
         let project = self.project.read(cx);
         self.dock_terminal_owners
             .iter()
-            .filter_map(move |(id, owner)| project.is_terminal_running(*id).then_some(*owner))
+            .filter_map(move |(terminal, owner)| {
+                project
+                    .is_terminal_running(terminal.entity_id())
+                    .then_some(*owner)
+            })
+            .chain(self.pending_dev_servers.keys().map(|(owner, _)| *owner))
+    }
+
+    pub fn stop_running_terminals(&mut self, owner: AgentPanelEntryId, cx: &mut Context<Self>) {
+        for ((pending_owner, _), stop_requested) in &mut self.pending_dev_servers {
+            if *pending_owner == owner {
+                *stop_requested = true;
+            }
+        }
+        let agent_terminal = match owner {
+            AgentPanelEntryId::Terminal(id) => self
+                .terminals
+                .get(&id)
+                .map(|entry| entry.view.read(cx).terminal().clone()),
+            AgentPanelEntryId::Thread(_) => None,
+        };
+        for terminal in self
+            .dock_terminal_owners
+            .iter()
+            .filter(|(_, entry)| **entry == owner)
+            .filter_map(|(terminal, _)| terminal.upgrade())
+            .chain(agent_terminal)
+        {
+            if self
+                .project
+                .read(cx)
+                .is_terminal_running(terminal.entity_id())
+            {
+                self.stop_terminal(&terminal, cx);
+            }
+        }
+    }
+
+    fn stop_terminal(&self, terminal: &Entity<terminal::Terminal>, cx: &mut Context<Self>) {
+        let stop = terminal.update(cx, terminal::Terminal::stop_running_command);
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = stop.await {
+                workspace.update(cx, |workspace, cx| workspace.show_error(error, cx))?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn start_dev_servers(
+        &mut self,
+        owner: AgentPanelEntryId,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(dock) = workspace.read(cx).panel::<TerminalPanel>(cx) else {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_error(anyhow!("The terminal dock is unavailable"), cx)
+            });
+            return;
+        };
+        for package in ["client", "server"] {
+            let key = (owner, package);
+            let id = task::TaskId(format!("dev-server-{owner:?}-{package}"));
+            if self.pending_dev_servers.contains_key(&key)
+                || self.dock_terminal_owners.iter().any(|(terminal, entry)| {
+                    *entry == owner
+                        && terminal.upgrade().is_some_and(|terminal| {
+                            terminal.read(cx).task().is_some_and(|task| {
+                                task.status == terminal::TaskStatus::Running
+                                    && task.spawned_task.id == id
+                            })
+                        })
+                })
+            {
+                continue;
+            }
+            let label = format!("pnpm --filter {package} dev");
+            let task = task::SpawnInTerminal {
+                id,
+                command: Some("pnpm".into()),
+                args: vec!["--filter".into(), package.into(), "dev".into()],
+                full_label: label.clone(),
+                command_label: label.clone(),
+                label,
+                cwd: cwd.clone(),
+                reveal: task::RevealStrategy::NoFocus,
+                use_new_terminal: true,
+                allow_concurrent_runs: true,
+                show_summary: true,
+                ..Default::default()
+            };
+            self.pending_dev_servers.insert(key, false);
+            let spawn = dock.update(cx, |dock, cx| dock.spawn_task(&task, window, cx));
+            cx.spawn(async move |panel, cx| {
+                let result = spawn.await;
+                panel.update(cx, |panel, cx| {
+                    let stop_requested = panel.pending_dev_servers.remove(&key) == Some(true);
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                    let terminal = result
+                        .with_context(|| format!("Failed to start the {package} dev server"))?;
+                    if let Some(terminal) = terminal.upgrade() {
+                        panel.set_dock_terminal_owner(&terminal, owner, cx);
+                        if stop_requested {
+                            panel.stop_terminal(&terminal, cx);
+                        }
+                    }
+                    anyhow::Ok(())
+                })?
+            })
+            .detach_and_notify_err(workspace.downgrade(), window, cx);
+        }
+        cx.emit(AgentPanelEvent::EntryChanged);
     }
 
     pub fn terminals(&self, cx: &App) -> Vec<AgentPanelTerminalInfo> {

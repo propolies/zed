@@ -16913,6 +16913,7 @@ dependencies = [
  "serde_json",
  "settings",
  "telemetry",
+ "tempfile",
  "terminal_view",
  "theme",
  "theme_settings",

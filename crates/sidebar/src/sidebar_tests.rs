@@ -5784,8 +5784,157 @@ async fn test_dock_command_activity_stays_on_its_thread(cx: &mut TestAppContext)
             );
         });
         if running {
-            terminal.update(cx, |terminal, cx| terminal.input(b"\r".as_slice(), cx));
+            panel.update(cx, |panel, cx| {
+                panel.stop_running_terminals(AgentPanelEntryId::Thread(owner), cx);
+            });
         }
+    }
+}
+
+#[gpui::test]
+async fn test_start_and_stop_thread_dev_servers(cx: &mut TestAppContext) {
+    use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        std::fs::write(directory.path().join("pnpm.cmd"),
+            "@echo off\r\nset \"PACKAGE_ARGS=%*\"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0worker.ps1\" %2\r\n").unwrap();
+        std::fs::write(
+            directory.path().join("worker.ps1"),
+            r#"
+param($package)
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+[IO.File]::WriteAllText("$pwd/$package.port", $listener.LocalEndpoint.Port.ToString())
+[IO.File]::WriteAllText("$pwd/$package.started", $env:PACKAGE_ARGS)
+Start-Sleep -Seconds 60
+"#,
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = directory.path().join("pnpm");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' \"$*\" > \"$2.started\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(directory.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings
+                .terminal
+                .get_or_insert_default()
+                .project
+                .env
+                .get_or_insert_default()
+                .insert("PATH".into(), path.to_str().unwrap().to_owned());
+        });
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.executor().allow_parking();
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let dock = workspace.update_in(cx, |ws, window, cx| {
+        let dock = cx.new(|cx| TerminalPanel::new(ws, window, cx));
+        ws.add_panel(dock.clone(), window, cx);
+        dock
+    });
+    let owner = AgentPanelEntryId::Thread(ThreadId::new());
+    let other = AgentPanelEntryId::Thread(ThreadId::new());
+    let start = |owner, directory: &Path, cx: &mut VisualTestContext| {
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.start_dev_servers(
+                owner,
+                &ThreadEntryWorkspace::Open(workspace.clone()),
+                Some(directory.to_owned()),
+                window,
+                cx,
+            );
+        })
+    };
+    let other_directory = tempfile::tempdir().unwrap();
+    start(owner, directory.path(), cx);
+    start(owner, directory.path(), cx);
+    start(other, other_directory.path(), cx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (directory, package) in [directory.path(), other_directory.path()]
+        .into_iter()
+        .flat_map(|directory| ["client", "server"].map(|package| (directory, package)))
+    {
+        let marker = directory.join(format!("{package}.started"));
+        while std::fs::read_to_string(&marker).unwrap_or_default().trim()
+            != format!("--filter {package} dev")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{package} command did not start in its project directory"
+            );
+            cx.executor().timer(Duration::from_millis(100)).await;
+        }
+    }
+    start(owner, directory.path(), cx);
+    let terminals = dock.read_with(cx, |dock, cx| {
+        dock.panes()
+            .iter()
+            .flat_map(|pane| pane.read(cx).items())
+            .filter_map(|item| item.downcast::<TerminalView>())
+            .map(|view| view.read(cx).terminal().entity_id())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(terminals.len(), 4);
+    assert!(project.read_with(cx, |project, _| {
+        terminals.iter().all(|id| project.is_terminal_running(*id))
+    }));
+    panel.update(cx, |panel, cx| panel.stop_running_terminals(owner, cx));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while panel.read_with(cx, |panel, cx| {
+        panel
+            .running_dock_terminal_owners(cx)
+            .any(|entry| entry == owner)
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the first thread's servers did not stop"
+        );
+        cx.executor().timer(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel
+            .running_dock_terminal_owners(cx)
+            .collect::<Vec<_>>()),
+        vec![other, other]
+    );
+    #[cfg(windows)]
+    for package in ["client", "server"] {
+        let listening = |directory: &Path| {
+            let port = std::fs::read_to_string(directory.join(format!("{package}.port"))).unwrap();
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok()
+        };
+        assert!(
+            !listening(directory.path()),
+            "a stopped server still owns its port"
+        );
+        assert!(
+            listening(other_directory.path()),
+            "the other thread's server stopped"
+        );
+    }
+    panel.update(cx, |panel, cx| panel.stop_running_terminals(other, cx));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while project.read_with(cx, |project, _| project.has_running_terminals()) {
+        assert!(Instant::now() < deadline, "dev servers did not stop");
+        cx.executor().timer(Duration::from_millis(100)).await;
     }
 }
 

@@ -34,6 +34,18 @@ impl ProcessIdGetter {
         self.pid().is_some_and(|pid| pid != self.fallback_pid())
     }
 
+    pub(crate) fn stop_foreground_child(&self) -> anyhow::Result<()> {
+        if let Some(pid) = self.pid().filter(|pid| *pid != self.fallback_pid())
+            && unsafe { libc::killpg(pid.as_u32() as i32, libc::SIGKILL) } != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     fn pid(&self) -> Option<Pid> {
         // Negative pid means error.
         // Zero pid means no foreground process group is set on the PTY yet.
@@ -199,6 +211,64 @@ impl PtyProcessInfo {
 
     pub(crate) fn kill_child_process(&self) -> bool {
         self.get_child().is_some_and(|process| process.kill())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stop_windows_command(&self, include_shell: bool) -> anyhow::Result<()> {
+        let Some(shell) = self.get_child() else {
+            return Ok(());
+        };
+        let mut system = System::new();
+        let refresh = ProcessRefreshKind::nothing().without_tasks();
+        let shell_pid = [shell.pid()];
+        let targets = if include_shell {
+            ProcessesToUpdate::Some(&shell_pid)
+        } else {
+            ProcessesToUpdate::All
+        };
+        system.refresh_processes_specifics(targets, true, refresh);
+        if system
+            .process(shell.pid())
+            .is_none_or(|process| process.start_time() != shell.start_time())
+        {
+            return Ok(());
+        }
+        // A task owns its shell. In an interactive terminal keep the prompt
+        // and terminate each child tree, including workers spawned by pnpm.
+        let roots: Vec<_> = if include_shell {
+            vec![shell.pid()]
+        } else {
+            system
+                .processes()
+                .values()
+                .filter(|child| {
+                    child.parent() == Some(shell.pid()) && child.start_time() >= shell.start_time()
+                })
+                .map(Process::pid)
+                .collect()
+        };
+        drop(shell);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut command = util::command::new_std_command(
+            PathBuf::from(system_root).join(r"System32\taskkill.exe"),
+        );
+        command.args(["/T", "/F"]);
+        for root in &roots {
+            command.arg("/PID").arg(root.to_string());
+        }
+        let output = command.output()?;
+        if !output.status.success() {
+            system.refresh_processes_specifics(ProcessesToUpdate::Some(&roots), true, refresh);
+            anyhow::ensure!(
+                !roots.iter().any(|pid| system.process(*pid).is_some()),
+                "Could not stop terminal command: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

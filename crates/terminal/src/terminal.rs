@@ -3133,6 +3133,33 @@ impl Terminal {
         }
     }
 
+    pub fn stop_running_command(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if self.child_exited.is_some() {
+            return Task::ready(Ok(()));
+        }
+        #[cfg(windows)]
+        if !self.is_remote_terminal
+            && let TerminalType::Pty {
+                info,
+                resources: PtyResources::Active(_),
+            } = &self.terminal_type
+        {
+            let info = info.clone();
+            let include_shell = self.task.is_some();
+            return cx.background_spawn(async move { info.stop_windows_command(include_shell) });
+        }
+        #[cfg(unix)]
+        if let Some(shell) = self.local_shell_process() {
+            return Task::ready(shell.stop_foreground_child());
+        }
+        if self.task.is_some() && (!self.is_remote_terminal || !self.is_pty()) {
+            self.kill_active_task();
+        } else {
+            self.input(b"\x03".as_slice(), cx);
+        }
+        Task::ready(Ok(()))
+    }
+
     pub fn kill_active_task(&mut self) {
         if let Some(task) = self.task()
             && task.status == TaskStatus::Running
