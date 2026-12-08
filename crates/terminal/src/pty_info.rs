@@ -30,6 +30,10 @@ impl ProcessIdGetter {
 
 #[cfg(unix)]
 impl ProcessIdGetter {
+    pub(crate) fn has_foreground_child(&self) -> bool {
+        self.pid().is_some_and(|pid| pid != self.fallback_pid())
+    }
+
     fn pid(&self) -> Option<Pid> {
         // Negative pid means error.
         // Zero pid means no foreground process group is set on the PTY yet.
@@ -63,6 +67,40 @@ impl ProcessIdGetter {
         }
         Some(Pid::from_u32(pid))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn processes_with_children() -> Arc<collections::HashSet<Pid>> {
+    use std::time::{Duration, Instant};
+
+    // ConPTY exposes the shell PID. Share the machine-wide process scan between
+    // projects, including when several pollers wake up at once.
+    static SNAPSHOT: Mutex<Option<(Instant, Arc<collections::HashSet<Pid>>)>> = Mutex::new(None);
+    let mut snapshot = SNAPSHOT.lock();
+    if let Some((updated_at, parents)) = &*snapshot
+        && updated_at.elapsed() < Duration::from_secs(1)
+    {
+        return parents.clone();
+    }
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let parents = Arc::new(
+        system
+            .processes()
+            .values()
+            .filter_map(|child| {
+                let parent = system.process(child.parent()?)?;
+                (parent.start_time() <= child.start_time()).then_some(parent.pid())
+            })
+            .collect(),
+    );
+    *snapshot = Some((Instant::now(), Arc::clone(&parents)));
+    parents
 }
 
 #[derive(Clone, Debug)]

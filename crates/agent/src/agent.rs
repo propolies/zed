@@ -4626,7 +4626,7 @@ mod internal_tests {
             "the full terminal tool path should create a real PTY"
         );
 
-        historical_terminal.update(cx, |terminal, _cx| terminal.input(b"\n".to_vec()));
+        historical_terminal.update(cx, |terminal, cx| terminal.input(b"\n".to_vec(), cx));
 
         let result = task.await.expect("native terminal tool call succeeds");
         assert_eq!(result, "Command executed successfully.");

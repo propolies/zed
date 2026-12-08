@@ -446,8 +446,8 @@ impl TerminalView {
     /// Commits (sends) the given text to the PTY. Called by InputHandler::replace_text_in_range.
     pub(crate) fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.read_only && !text.is_empty() {
-            self.terminal.update(cx, |term, _| {
-                term.input(text.to_string().into_bytes());
+            self.terminal.update(cx, |term, cx| {
+                term.input(text.to_string().into_bytes(), cx);
             });
         }
     }
@@ -699,6 +699,7 @@ impl TerminalView {
                 term.try_keystroke(
                     &Keystroke::parse("ctrl-cmd-space").unwrap(),
                     TerminalSettings::get_global(cx).option_as_meta,
+                    cx,
                 )
             });
         } else {
@@ -997,7 +998,7 @@ impl TerminalView {
             _ => {
                 if let Some(text) = clipboard.text() {
                     self.terminal
-                        .update(cx, |terminal, _cx| terminal.paste(&text));
+                        .update(cx, |terminal, cx| terminal.paste(&text, cx));
                 }
             }
         }
@@ -1026,15 +1027,15 @@ impl TerminalView {
 
         if let Some(text) = clipboard.text() {
             self.terminal
-                .update(cx, |terminal, _cx| terminal.paste(&text));
+                .update(cx, |terminal, cx| terminal.paste(&text, cx));
         }
     }
 
     /// Emits a raw Ctrl+V so TUI agents can read the OS clipboard directly
     /// and attach images using their native workflows.
     fn forward_ctrl_v(&self, cx: &mut Context<Self>) {
-        self.terminal.update(cx, |term, _| {
-            term.input(vec![0x16]);
+        self.terminal.update(cx, |term, cx| {
+            term.input(vec![0x16], cx);
         });
     }
 
@@ -1048,8 +1049,8 @@ impl TerminalView {
             .collect::<String>();
         text.push(' ');
         window.focus(&self.focus_handle(cx), cx);
-        self.terminal.update(cx, |terminal, _| {
-            terminal.paste(&text);
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.paste(&text, cx);
         });
     }
 
@@ -1059,8 +1060,8 @@ impl TerminalView {
         }
         self.clear_bell(cx);
         self.blink_manager.update(cx, BlinkManager::pause_blinking);
-        self.terminal.update(cx, |term, _| {
-            term.input(text.0.to_string().into_bytes());
+        self.terminal.update(cx, |term, cx| {
+            term.input(text.0.to_string().into_bytes(), cx);
         });
     }
 
@@ -1325,6 +1326,7 @@ fn subscribe_for_terminal_events(
                     ),
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
+                Event::InputSubmitted | Event::Exited => {}
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
@@ -1373,7 +1375,11 @@ impl TerminalView {
         }
         let (handled, vi_mode_enabled) = self.terminal.update(cx, |term, cx| {
             (
-                term.try_keystroke(keystroke, TerminalSettings::get_global(cx).option_as_meta),
+                term.try_keystroke(
+                    keystroke,
+                    TerminalSettings::get_global(cx).option_as_meta,
+                    cx,
+                ),
                 term.vi_mode_enabled(),
             )
         });

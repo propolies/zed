@@ -17,9 +17,9 @@ use agent_ui::threads_archive_view::{
     fuzzy_match_positions,
 };
 use agent_ui::{
-    AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
-    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
+    AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEntryId, AgentPanelEvent,
+    AgentThreadSource, ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE,
+    NewTerminalThread, NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
@@ -364,6 +364,7 @@ struct TerminalEntry {
     workspace: ThreadEntryWorkspace,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     has_notification: bool,
+    is_running: bool,
     highlight_positions: Vec<usize>,
 }
 
@@ -430,6 +431,7 @@ enum ListEntry {
         label: SharedString,
         highlight_positions: Vec<usize>,
         has_running_threads: bool,
+        has_running_terminals: bool,
         waiting_thread_count: usize,
         has_notifications: bool,
         is_active: bool,
@@ -535,6 +537,7 @@ struct SidebarContents {
     entries: Vec<ListEntry>,
     branch_groups: HashMap<ThreadId, Arc<[Arc<ThreadEntry>]>>,
     notified_threads: HashSet<agent_ui::ThreadId>,
+    threads_with_running_terminals: HashSet<ThreadId>,
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
     has_open_projects: bool,
@@ -1295,7 +1298,8 @@ impl Sidebar {
             |this, project, event, _window, cx| match event {
                 ProjectEvent::WorktreeAdded(_)
                 | ProjectEvent::WorktreeRemoved(_)
-                | ProjectEvent::WorktreeOrderChanged => {
+                | ProjectEvent::WorktreeOrderChanged
+                | ProjectEvent::TerminalActivityChanged => {
                     this.schedule_update_entries(false, cx);
                 }
                 ProjectEvent::WorktreePathsChanged { old_worktree_paths } => {
@@ -1742,16 +1746,30 @@ impl Sidebar {
         };
 
         let groups = mw.project_groups(cx);
-        let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
+        let mut live_notified_terminal_ids = HashSet::new();
+        let mut running_terminal_ids = HashSet::new();
+        let mut threads_with_running_terminals = HashSet::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                live_notified_terminal_ids.extend(
-                    agent_panel
-                        .read(cx)
-                        .terminals(cx)
-                        .into_iter()
-                        .filter_map(|terminal| terminal.has_notification.then_some(terminal.id)),
-                );
+                let agent_panel = agent_panel.read(cx);
+                for owner in agent_panel.running_dock_terminal_owners(cx) {
+                    match owner {
+                        AgentPanelEntryId::Thread(id) => {
+                            threads_with_running_terminals.insert(id);
+                        }
+                        AgentPanelEntryId::Terminal(id) => {
+                            running_terminal_ids.insert(id);
+                        }
+                    }
+                }
+                for terminal in agent_panel.terminals(cx) {
+                    if terminal.has_notification {
+                        live_notified_terminal_ids.insert(terminal.id);
+                    }
+                    if terminal.is_running {
+                        running_terminal_ids.insert(terminal.id);
+                    }
+                }
             }
         }
 
@@ -1815,11 +1833,13 @@ impl Sidebar {
                         worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
                     let has_notification =
                         live_notified_terminal_ids.contains(&metadata.terminal_id);
+                    let is_running = running_terminal_ids.contains(&metadata.terminal_id);
                     TerminalEntry {
                         metadata,
                         workspace,
                         worktrees,
                         has_notification,
+                        is_running,
                         highlight_positions: Vec::new(),
                     }
                 };
@@ -1908,6 +1928,13 @@ impl Sidebar {
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
+            let has_running_terminals = group_workspaces.iter().any(|workspace| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .has_running_terminals()
+            });
             let mut waiting_thread_count: usize = 0;
             let group_host = group_key.host();
 
@@ -2268,6 +2295,7 @@ impl Sidebar {
                     label,
                     highlight_positions: workspace_highlight_positions,
                     has_running_threads,
+                    has_running_terminals,
                     waiting_thread_count,
                     has_notifications: has_thread_notifications || has_terminal_notifications,
                     is_active,
@@ -2314,6 +2342,7 @@ impl Sidebar {
                     label,
                     highlight_positions: Vec::new(),
                     has_running_threads,
+                    has_running_terminals,
                     waiting_thread_count,
                     has_notifications: has_thread_notifications || has_terminal_notifications,
                     is_active,
@@ -2347,6 +2376,7 @@ impl Sidebar {
             entries,
             branch_groups,
             notified_threads,
+            threads_with_running_terminals,
             notified_terminals,
             project_header_indices,
             has_open_projects,
@@ -2590,6 +2620,7 @@ impl Sidebar {
                 label,
                 highlight_positions,
                 has_running_threads,
+                has_running_terminals,
                 waiting_thread_count,
                 has_notifications,
                 is_active: is_active_group,
@@ -2610,6 +2641,7 @@ impl Sidebar {
                     label,
                     highlight_positions,
                     *has_running_threads,
+                    *has_running_terminals,
                     *waiting_thread_count,
                     *has_notifications,
                     *is_active_group,
@@ -2690,6 +2722,7 @@ impl Sidebar {
         label: &SharedString,
         highlight_positions: &[usize],
         has_running_threads: bool,
+        has_running_terminals: bool,
         waiting_thread_count: usize,
         has_notifications: bool,
         is_active: bool,
@@ -2785,20 +2818,32 @@ impl Sidebar {
                     .min_w_0()
                     .w_full()
                     .gap_1()
+                    .when(
+                        has_running_terminals || (is_collapsed && has_running_threads),
+                        |this| {
+                            this.child(
+                                h_flex()
+                                    .id(format!("{id_prefix}running-indicator-{ix}"))
+                                    .flex_none()
+                                    .when(has_running_terminals, |this| {
+                                        this.debug_selector(|| "project-terminal-running".into())
+                                            .tooltip(Tooltip::text("Terminal command running"))
+                                    })
+                                    .child(
+                                        Icon::new(IconName::LoadCircle)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted)
+                                            .with_rotate_animation(2),
+                                    ),
+                            )
+                        },
+                    )
                     .child(label)
                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
                         this.child(icon)
                     })
                     .when(is_collapsed, |this| {
-                        this.when(has_running_threads, |this| {
-                            this.child(
-                                Icon::new(IconName::LoadCircle)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
-                            )
-                        })
-                        .when(waiting_thread_count > 0, |this| {
+                        this.when(waiting_thread_count > 0, |this| {
                             let tooltip_text = if waiting_thread_count == 1 {
                                 "1 thread is waiting for confirmation".to_string()
                             } else {
@@ -3729,6 +3774,7 @@ impl Sidebar {
             label,
             highlight_positions,
             has_running_threads,
+            has_running_terminals,
             waiting_thread_count,
             has_notifications,
             is_active,
@@ -3748,6 +3794,7 @@ impl Sidebar {
             &label,
             &highlight_positions,
             *has_running_threads,
+            *has_running_terminals,
             *waiting_thread_count,
             *has_notifications,
             *is_active,
@@ -7009,6 +7056,11 @@ impl Sidebar {
 
         let is_hovered = self.hovered_thread_index == Some(ix);
         let is_continuing = self.continuing_threads.contains(&thread.metadata.thread_id);
+        let show_continuation = is_continuing && !grouped;
+        let has_running_terminal = self
+            .contents
+            .threads_with_running_terminals
+            .contains(&thread.metadata.thread_id);
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
@@ -7088,17 +7140,44 @@ impl Sidebar {
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
-            .when(is_continuing && !grouped, |this| {
+            .when(show_continuation || has_running_terminal, |this| {
                 this.trailing_slot(
-                    div()
-                        .id(("continuing-thread", ix))
-                        .debug_selector(|| "continuing-thread".to_string())
-                        .tooltip(Tooltip::text("Starting a New Codex Thread"))
-                        .child(
-                            Icon::new(IconName::LoadCircle)
-                                .size(IconSize::Small)
-                                .with_rotate_animation(2),
-                        ),
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .when(has_running_terminal, |this| {
+                            this.child(
+                                h_flex()
+                                    .id("running-dock-terminal")
+                                    .gap_0p5()
+                                    .debug_selector(|| "running-dock-terminal".into())
+                                    .tooltip(Tooltip::text("Terminal command running"))
+                                    .child(
+                                        Icon::new(IconName::Terminal)
+                                            .size(IconSize::Small)
+                                            .color(Color::Accent),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::LoadCircle)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Accent)
+                                            .with_rotate_animation(2),
+                                    ),
+                            )
+                        })
+                        .when(show_continuation, |this| {
+                            this.child(
+                                div()
+                                    .id(("continuing-thread", ix))
+                                    .debug_selector(|| "continuing-thread".to_string())
+                                    .tooltip(Tooltip::text("Starting a New Codex Thread"))
+                                    .child(
+                                        Icon::new(IconName::LoadCircle)
+                                            .size(IconSize::Small)
+                                            .with_rotate_animation(2),
+                                    ),
+                            )
+                        }),
                 )
             })
             .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
@@ -7435,6 +7514,20 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .notified(terminal.has_notification)
+            .when(terminal.is_running, |this| {
+                this.trailing_slot(
+                    h_flex()
+                        .id("terminal-running")
+                        .flex_none()
+                        .child(
+                            Icon::new(IconName::LoadCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Accent)
+                                .with_rotate_animation(2),
+                        )
+                        .tooltip(Tooltip::text("Terminal command running")),
+                )
+            })
             .highlight_positions(highlight_positions)
             .selected(is_active)
             .focused(is_focused)

@@ -185,9 +185,9 @@ impl TerminalInlineAssistant {
         assist
             .terminal
             .update(cx, |terminal, cx| {
-                terminal
-                    .terminal()
-                    .update(cx, |terminal, _| terminal.input(CLEAR_INPUT.as_bytes()));
+                terminal.terminal().update(cx, |terminal, cx| {
+                    terminal.input(CLEAR_INPUT.as_bytes(), cx)
+                });
             })
             .log_err();
 

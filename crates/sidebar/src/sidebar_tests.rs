@@ -31,6 +31,7 @@ use settings::{
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use util::{path_list::PathList, rel_path::rel_path};
 use workspace::{
@@ -2326,6 +2327,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
         label: path.into(),
         highlight_positions: Vec::new(),
         has_running_threads: false,
+        has_running_terminals: false,
         waiting_thread_count: 0,
         has_notifications: false,
         is_active: false,
@@ -2419,6 +2421,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 label: "expanded-project".into(),
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
+                has_running_terminals: false,
                 waiting_thread_count: 0,
                 has_notifications: false,
                 is_active: true,
@@ -2566,6 +2569,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 label: "collapsed-project".into(),
                 highlight_positions: Vec::new(),
                 has_running_threads: false,
+                has_running_terminals: false,
                 waiting_thread_count: 0,
                 has_notifications: false,
                 is_active: false,
@@ -5679,6 +5683,110 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
         fs.is_dir(Path::new("/external-worktree")).await,
         "external linked worktree directory should remain on disk when no archive root is produced"
     );
+}
+
+#[gpui::test]
+async fn test_dock_command_activity_stays_on_its_thread(cx: &mut TestAppContext) {
+    use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
+
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    #[cfg(windows)]
+    let (shell, args, command) = (
+        "cmd.exe",
+        vec!["/d".into(), "/q".into()],
+        "cmd.exe /d /q /c \"set /p answer=\"\r",
+    );
+    #[cfg(unix)]
+    let (shell, args, command) = ("/bin/sh", vec!["-i".into()], "/bin/sh -c 'read answer'\r");
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.terminal.get_or_insert_default().project.shell =
+                Some(settings::settings_content::Shell::WithArguments {
+                    program: shell.into(),
+                    args,
+                    title_override: None,
+                });
+        });
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.executor().allow_parking();
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    send_message(&panel, cx);
+    let session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    let owner = active_thread_id(&panel, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let dock = workspace.update_in(cx, |workspace, window, cx| {
+        let dock = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+        workspace.add_panel(dock.clone(), window, cx);
+        TerminalPanel::open_terminal(
+            workspace,
+            &workspace::OpenTerminal {
+                working_directory: std::env::temp_dir(),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        dock
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let terminal = loop {
+        if let Some(view) = dock.read_with(cx, |dock, cx| {
+            dock.panes()
+                .iter()
+                .find_map(|pane| pane.read(cx).active_item()?.downcast::<TerminalView>())
+        }) {
+            break view.read_with(cx, |view, _| view.terminal().clone());
+        }
+        assert!(Instant::now() < deadline, "dock terminal did not open");
+        cx.executor().timer(Duration::from_millis(50)).await;
+    };
+
+    let indicators = |cx: &mut VisualTestContext| {
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(400.), px(400.)),
+            |_, _| sidebar.clone().into_any_element(),
+        );
+        (
+            cx.debug_bounds("project-terminal-running").is_some(),
+            cx.debug_bounds("running-dock-terminal").is_some(),
+        )
+    };
+    assert_eq!(indicators(cx), (false, false));
+    terminal.update(cx, |terminal, cx| terminal.input(command.as_bytes(), cx));
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    assert_ne!(active_thread_id(&panel, cx), owner);
+
+    for running in [true, false] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while indicators(cx) != (running, running) {
+            assert!(
+                Instant::now() < deadline,
+                "expected project and thread indicators to become {running}"
+            );
+            cx.executor().timer(Duration::from_millis(100)).await;
+        }
+        sidebar.read_with(cx, |sidebar, _| {
+            assert_eq!(
+                sidebar
+                    .contents
+                    .threads_with_running_terminals
+                    .contains(&owner),
+                running
+            );
+            assert_eq!(
+                sidebar.contents.threads_with_running_terminals.len(),
+                usize::from(running)
+            );
+        });
+        if running {
+            terminal.update(cx, |terminal, cx| terminal.input(b"\r".as_slice(), cx));
+        }
+    }
 }
 
 #[gpui::test]

@@ -22,7 +22,7 @@ use mappings::mouse::{
 };
 
 use async_channel::{Receiver, Sender};
-use collections::{HashMap, VecDeque};
+use collections::{HashMap, HashSet, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
@@ -52,9 +52,10 @@ use vte::ansi::{Attr, Handler, Processor, StdSyncHandler};
 pub use vte::ansi::{Color, NamedColor, Rgb};
 
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window, actions, black, px,
+    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, Entity, EntityId,
+    EventEmitter, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window,
+    actions, black, px,
 };
 
 #[cfg(not(windows))]
@@ -663,6 +664,8 @@ pub enum Event {
     TitleChanged,
     BreadcrumbsChanged,
     OutputReplaced,
+    InputSubmitted,
+    Exited,
     CloseTerminal,
     Bell,
     Wakeup,
@@ -2202,7 +2205,13 @@ impl Terminal {
         }
     }
 
-    pub fn input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
+    pub fn input(&mut self, input: impl Into<Cow<'static, [u8]>>, cx: &mut Context<Self>) {
+        let input = input.into();
+        if input.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+            && self.local_shell_process().is_some()
+        {
+            cx.emit(Event::InputSubmitted);
+        }
         self.keyboard_input_sent = true;
         self.complete_init_command_startup_handshake();
         self.write_input(input);
@@ -2444,7 +2453,12 @@ impl Terminal {
         }
     }
 
-    pub fn try_keystroke(&mut self, keystroke: &Keystroke, option_as_meta: bool) -> bool {
+    pub fn try_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        option_as_meta: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.vi_mode_enabled {
             self.vi_motion(keystroke);
             return true;
@@ -2454,8 +2468,8 @@ impl Terminal {
         let esc = to_esc_str(keystroke, self.last_content.mode, option_as_meta);
         if let Some(esc) = esc {
             match esc {
-                Cow::Borrowed(string) => self.input(string.as_bytes()),
-                Cow::Owned(string) => self.input(string.into_bytes()),
+                Cow::Borrowed(string) => self.input(string.as_bytes(), cx),
+                Cow::Owned(string) => self.input(string.into_bytes(), cx),
             };
             true
         } else {
@@ -2474,14 +2488,14 @@ impl Terminal {
     }
 
     ///Paste text into the terminal
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let paste_text = if self.last_content.mode.contains(Modes::BRACKETED_PASTE) {
             format!("{}{}{}", "\x1b[200~", text.replace('\x1b', ""), "\x1b[201~")
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
 
-        self.input(paste_text.into_bytes());
+        self.input(paste_text.into_bytes(), cx);
     }
 
     pub fn sync(&mut self, mode: MouseInputMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -2816,7 +2830,7 @@ impl Terminal {
                         && let Some(item) = cx.read_from_primary()
                     {
                         let text = item.text().unwrap_or_default();
-                        self.paste(&text);
+                        self.paste(&text, cx);
                     }
                 }
                 _ => {}
@@ -3197,6 +3211,59 @@ impl Terminal {
         }
     }
 
+    pub fn local_shell_process(&self) -> Option<&ProcessIdGetter> {
+        if self.task.is_none()
+            && !self.is_remote_terminal
+            && self.child_exited.is_none()
+            && self.has_active_pty_resources()
+        {
+            self.pid_getter()
+        } else {
+            None
+        }
+    }
+
+    pub fn running_shells(
+        terminals: impl Iterator<Item = Entity<Self>>,
+        cx: &App,
+    ) -> Task<HashSet<EntityId>> {
+        let mut running = HashSet::default();
+        #[cfg(windows)]
+        let mut shells = Vec::new();
+        for terminal in terminals {
+            let id = terminal.entity_id();
+            if let Some(shell) = terminal.read(cx).local_shell_process() {
+                #[cfg(unix)]
+                if shell.has_foreground_child() {
+                    running.insert(id);
+                }
+                #[cfg(windows)]
+                shells.push((id, shell.fallback_pid()));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            Task::ready(running)
+        }
+
+        #[cfg(windows)]
+        {
+            if shells.is_empty() {
+                return Task::ready(running);
+            }
+            cx.background_spawn(async move {
+                let parents = pty_info::processes_with_children();
+                running.extend(
+                    shells
+                        .into_iter()
+                        .filter_map(|(id, shell)| parents.contains(&shell).then_some(id)),
+                );
+                running
+            })
+        }
+    }
+
     pub fn task(&self) -> Option<&TaskState> {
         self.task.as_ref()
     }
@@ -3218,6 +3285,7 @@ impl Terminal {
         exit_status: Option<ExitStatus>,
         cx: &mut Context<Terminal>,
     ) {
+        cx.emit(Event::Exited);
         if let Some(tx) = &self.completion_tx {
             tx.try_send(exit_status).ok();
         }
@@ -4351,6 +4419,65 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_running_commands_tracks_silent_command_in_interactive_shell(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        #[cfg(unix)]
+        let (shell, args, command) = ("/bin/sh", &["-i"][..], "/bin/sh -c 'read answer'\r");
+        #[cfg(windows)]
+        let (shell, args, command) = (
+            "cmd.exe",
+            &["/d", "/q"][..],
+            "cmd.exe /d /q /c \"set /p answer=\"\r",
+        );
+        let builder = cx
+            .update(|cx| {
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::interactive(),
+                    Shell::WithArguments {
+                        program: shell.to_owned(),
+                        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    Vec::new(),
+                    PathStyle::local(),
+                )
+            })
+            .await
+            .expect("start interactive shell");
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        let activity = |cx: &TestAppContext| {
+            cx.update(|cx| Terminal::running_shells(std::iter::once(terminal.clone()), cx))
+        };
+
+        assert!(activity(cx).await.is_empty());
+        for (input, expected_running) in [(command, true), ("\r", false)] {
+            terminal.update(cx, |terminal, cx| terminal.input(input.as_bytes(), cx));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while activity(cx).await.contains(&terminal.entity_id()) != expected_running {
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal activity did not become {expected_running}"
+                );
+                cx.background_executor
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        }
+    }
+
     // TODO should be tested on Linux too, but does not work there well
     #[cfg(target_os = "macos")]
     #[gpui::test(iterations = 10)]
@@ -4402,8 +4529,8 @@ mod tests {
 
         let first_event = event_rx.recv().await.expect("No wakeup event received");
 
-        terminal.update(cx, |terminal, _| {
-            let success = terminal.try_keystroke(&Keystroke::parse("ctrl-d").unwrap(), false);
+        terminal.update(cx, |terminal, cx| {
+            let success = terminal.try_keystroke(&Keystroke::parse("ctrl-d").unwrap(), false, cx);
             assert!(success, "Should have registered ctrl-d sequence");
         });
 
@@ -4460,12 +4587,12 @@ mod tests {
 
         let first_event = event_rx.recv().await.expect("No wakeup event received");
 
-        terminal.update(cx, |terminal, _| {
-            terminal.input(b"false\r".to_vec());
+        terminal.update(cx, |terminal, cx| {
+            terminal.input(b"false\r".to_vec(), cx);
         });
         cx.executor().timer(Duration::from_millis(500)).await;
-        terminal.update(cx, |terminal, _| {
-            terminal.input(b"exit\r".to_vec());
+        terminal.update(cx, |terminal, cx| {
+            terminal.input(b"exit\r".to_vec(), cx);
         });
 
         let mut all_events = vec![first_event];
@@ -4781,7 +4908,7 @@ mod tests {
 
         let wrote = terminal.update(cx, |terminal, cx| {
             terminal.write_output(b"startup output\nprompt", cx);
-            terminal.input(b"user input".to_vec());
+            terminal.input(b"user input".to_vec(), cx);
             terminal.write_init_command_after_startup(b"agent\r".to_vec(), cx)
         });
         assert!(!wrote);

@@ -89,7 +89,7 @@ use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
-use terminal_view::TerminalView;
+use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -216,6 +216,12 @@ fn terminal_program_to_report(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TerminalId(uuid::Uuid);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AgentPanelEntryId {
+    Thread(ThreadId),
+    Terminal(TerminalId),
+}
+
 impl TerminalId {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_new() -> Self {
@@ -247,6 +253,7 @@ pub struct AgentPanelTerminalInfo {
     pub title: SharedString,
     pub created_at: DateTime<Utc>,
     pub has_notification: bool,
+    pub is_running: bool,
     pub custom_title: Option<SharedString>,
     pub working_directory: Option<PathBuf>,
 }
@@ -805,8 +812,8 @@ pub fn init(cx: &mut App) {
                                     if !text.is_empty() {
                                         let view = agent_terminal.view.clone();
                                         view.update(cx, |view, cx| {
-                                            view.terminal().update(cx, |terminal, _| {
-                                                terminal.paste(&text);
+                                            view.terminal().update(cx, |terminal, cx| {
+                                                terminal.paste(&text, cx);
                                             });
                                             window.focus(&view.focus_handle(cx), cx);
                                         });
@@ -1239,6 +1246,7 @@ pub struct AgentPanel {
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
+    dock_terminal_owners: HashMap<gpui::EntityId, AgentPanelEntryId>,
     pending_terminal_spawn: Option<TerminalId>,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
@@ -1613,6 +1621,9 @@ impl AgentPanel {
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
         let _project_subscription =
             cx.subscribe(&project, |this, _project, event, cx| match event {
+                project::Event::TerminalInputSubmitted(terminal) => {
+                    this.associate_dock_terminal(terminal, cx);
+                }
                 project::Event::WorktreeAdded(_)
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
@@ -1660,6 +1671,7 @@ impl AgentPanel {
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
+            dock_terminal_owners: HashMap::default(),
             pending_terminal_spawn: None,
             #[cfg(test)]
             test_terminal_spawn_gate: None,
@@ -2365,6 +2377,8 @@ impl AgentPanel {
                     this.request_close_terminal_from_terminal_event(terminal_id, cx);
                 }
                 TerminalEvent::BlinkChanged(_)
+                | TerminalEvent::InputSubmitted
+                | TerminalEvent::Exited
                 | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
                 | TerminalEvent::NewNavigationTarget(_)
@@ -3496,6 +3510,62 @@ impl AgentPanel {
         true
     }
 
+    fn associate_dock_terminal(
+        &mut self,
+        terminal: &Entity<terminal::Terminal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dock) = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+        else {
+            return;
+        };
+        if !dock.read(cx).panes().iter().any(|pane| {
+            pane.read(cx).items().any(|item| {
+                item.downcast::<TerminalView>()
+                    .is_some_and(|view| view.read(cx).terminal() == terminal)
+            })
+        }) {
+            return;
+        }
+        let id = terminal.entity_id();
+        let owner = self
+            .active_terminal_id()
+            .map(AgentPanelEntryId::Terminal)
+            .or_else(|| {
+                let thread_id = self.active_thread_id(cx)?;
+                let stored_id = self.active_agent_thread(cx).and_then(|thread| {
+                    ThreadMetadataStore::try_global(cx)?
+                        .read(cx)
+                        .entry_by_session(thread.read(cx).session_id())
+                        .map(|metadata| metadata.thread_id)
+                });
+                Some(AgentPanelEntryId::Thread(stored_id.unwrap_or(thread_id)))
+            });
+        if let Some(owner) = owner {
+            if self.dock_terminal_owners.insert(id, owner).is_none() {
+                cx.observe_release(terminal, move |panel, _, _| {
+                    panel.dock_terminal_owners.remove(&id);
+                })
+                .detach();
+            }
+        } else {
+            self.dock_terminal_owners.remove(&id);
+        }
+    }
+
+    pub fn running_dock_terminal_owners<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = AgentPanelEntryId> + 'a {
+        let project = self.project.read(cx);
+        self.dock_terminal_owners
+            .iter()
+            .filter_map(move |(id, owner)| project.is_terminal_running(*id).then_some(*owner))
+    }
+
     pub fn terminals(&self, cx: &App) -> Vec<AgentPanelTerminalInfo> {
         self.terminals
             .iter()
@@ -3504,6 +3574,10 @@ impl AgentPanel {
                 title: terminal.title(cx),
                 created_at: terminal.created_at,
                 has_notification: terminal.has_notification,
+                is_running: self
+                    .project
+                    .read(cx)
+                    .is_terminal_running(terminal.view.read(cx).terminal().entity_id()),
                 custom_title: terminal.custom_title(cx),
                 working_directory: terminal.working_directory.clone(),
             })

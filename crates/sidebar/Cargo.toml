@@ -55,6 +55,7 @@ git_ui_core.workspace = true
 zed_actions.workspace = true
 
 [dev-dependencies]
+terminal_view.workspace = true
 acp_thread = { workspace = true, features = ["test-support"] }
 agent = { workspace = true, features = ["test-support"] }
 agent_ui = { workspace = true, features = ["test-support"] }

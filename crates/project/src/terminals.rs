@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result};
-use collections::HashMap;
-use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
+use collections::{HashMap, HashSet};
+use gpui::{App, AppContext as _, Context, Entity, EntityId, Task, WeakEntity};
 
 use futures::{FutureExt, future::Shared};
 use itertools::Itertools as _;
@@ -16,20 +16,105 @@ use std::{
 };
 use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
 use terminal::{
-    Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
+    TaskStatus, Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
 };
 use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
 };
 
-use crate::{Project, ProjectPath};
+use crate::{Event, Project, ProjectPath};
 
+#[derive(Default)]
 pub struct Terminals {
-    pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
+    shells: HashMap<EntityId, WeakEntity<Terminal>>,
+    running_shells: HashSet<EntityId>,
+    running_tasks: HashSet<EntityId>,
+    activity_task: Option<Task<()>>,
 }
 
 impl Project {
+    pub fn has_running_terminals(&self) -> bool {
+        !self.terminals.running_shells.is_empty() || !self.terminals.running_tasks.is_empty()
+    }
+
+    pub fn is_terminal_running(&self, terminal_id: EntityId) -> bool {
+        self.terminals.running_shells.contains(&terminal_id)
+            || self.terminals.running_tasks.contains(&terminal_id)
+    }
+
+    fn untrack_terminal(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        self.terminals.shells.remove(&id);
+        if self.terminals.running_tasks.remove(&id) || self.terminals.running_shells.remove(&id) {
+            cx.emit(Event::TerminalActivityChanged);
+        }
+        if self.terminals.shells.is_empty() {
+            self.terminals.activity_task = None;
+        }
+    }
+
+    fn track_terminal(&mut self, terminal: &Entity<Terminal>, cx: &mut Context<Self>) {
+        let id = terminal.entity_id();
+        cx.observe_release(terminal, move |project, _, cx| {
+            project.untrack_terminal(id, cx);
+            cx.notify();
+        })
+        .detach();
+        if let Some(task) = terminal.read(cx).task() {
+            if task.status != TaskStatus::Running {
+                return;
+            }
+            self.terminals.running_tasks.insert(id);
+            cx.emit(Event::TerminalActivityChanged);
+        } else if terminal.read(cx).local_shell_process().is_some() {
+            self.terminals.shells.insert(id, terminal.downgrade());
+            if self.terminals.activity_task.is_none() {
+                self.terminals.activity_task = Some(Self::poll_shell_activity(cx));
+            }
+        } else {
+            return;
+        }
+
+        cx.subscribe(terminal, move |project, terminal, event, cx| match event {
+            terminal::Event::InputSubmitted if !project.is_terminal_running(id) => {
+                cx.emit(Event::TerminalInputSubmitted(terminal));
+            }
+            terminal::Event::Exited => project.untrack_terminal(id, cx),
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn poll_shell_activity(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |project, cx| {
+            while let Ok(activity) = project.read_with(cx, |project, cx| {
+                Terminal::running_shells(
+                    project
+                        .terminals
+                        .shells
+                        .values()
+                        .filter_map(WeakEntity::upgrade),
+                    cx,
+                )
+            }) {
+                let mut running = activity.await;
+                if project
+                    .update(cx, |project, cx| {
+                        running.retain(|id| project.terminals.shells.contains_key(id));
+                        if project.terminals.running_shells != running {
+                            project.terminals.running_shells = running;
+                            cx.emit(Event::TerminalActivityChanged);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+    }
+
     pub fn active_entry_directory(&self, cx: &App) -> Option<PathBuf> {
         let entry_id = self.active_entry()?;
         let worktree = self.worktree_for_entry(entry_id, cx)?;
@@ -259,24 +344,7 @@ impl Project {
             project.update(cx, move |this, cx| {
                 let terminal_handle = cx.new(|cx| builder.subscribe(cx));
 
-                this.terminals
-                    .local_handles
-                    .push(terminal_handle.downgrade());
-
-                let id = terminal_handle.entity_id();
-                cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
-                    let handles = &mut project.terminals.local_handles;
-
-                    if let Some(index) = handles
-                        .iter()
-                        .position(|terminal| terminal.entity_id() == id)
-                    {
-                        handles.remove(index);
-                        cx.notify();
-                    }
-                })
-                .detach();
-
+                this.track_terminal(&terminal_handle, cx);
                 terminal_handle
             })
         })
@@ -463,24 +531,7 @@ impl Project {
             project.update(cx, move |this, cx| {
                 let terminal_handle = cx.new(|cx| builder.subscribe(cx));
 
-                this.terminals
-                    .local_handles
-                    .push(terminal_handle.downgrade());
-
-                let id = terminal_handle.entity_id();
-                cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
-                    let handles = &mut project.terminals.local_handles;
-
-                    if let Some(index) = handles
-                        .iter()
-                        .position(|terminal| terminal.entity_id() == id)
-                    {
-                        handles.remove(index);
-                        cx.notify();
-                    }
-                })
-                .detach();
-
+                this.track_terminal(&terminal_handle, cx);
                 terminal_handle
             })
         })
@@ -509,25 +560,7 @@ impl Project {
             project.update(cx, |project, cx| {
                 let terminal_handle = cx.new(|cx| terminal.subscribe(cx));
 
-                project
-                    .terminals
-                    .local_handles
-                    .push(terminal_handle.downgrade());
-
-                let id = terminal_handle.entity_id();
-                cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
-                    let handles = &mut project.terminals.local_handles;
-
-                    if let Some(index) = handles
-                        .iter()
-                        .position(|terminal| terminal.entity_id() == id)
-                    {
-                        handles.remove(index);
-                        cx.notify();
-                    }
-                })
-                .detach();
-
+                project.track_terminal(&terminal_handle, cx);
                 terminal_handle
             })
         })
@@ -745,6 +778,54 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use pretty_assertions::assert_eq;
+
+    #[gpui::test]
+    async fn short_task_reports_activity_until_exit_with_its_tab_open(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let project = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let transitions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let transitions = transitions.clone();
+            cx.subscribe(&project, move |project, event, cx| {
+                if matches!(event, Event::TerminalActivityChanged) {
+                    transitions
+                        .borrow_mut()
+                        .push(project.read(cx).has_running_terminals());
+                }
+            })
+        });
+        let (command, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/d".into(), "/c".into(), "exit 0".into()])
+        } else {
+            ("/bin/sh", vec!["-c".into(), "exit 0".into()])
+        };
+        let terminal = project
+            .update(cx, |project, cx| {
+                project.create_terminal_task(
+                    SpawnInTerminal {
+                        command: Some(command.into()),
+                        args,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("start short task");
+        terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(*transitions.borrow(), vec![true, false]);
+        project.read_with(cx, |project, _| {
+            assert!(!project.is_terminal_running(terminal.entity_id()));
+            assert!(project.terminals.activity_task.is_none());
+        });
+    }
 
     fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
         SpawnInTerminal {
