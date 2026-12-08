@@ -169,7 +169,7 @@ impl ThreadSafeConnection {
     pub fn write<T: 'static + Send + Sync>(
         &self,
         callback: impl 'static + Send + FnOnce(&Connection) -> T,
-    ) -> impl Future<Output = T> {
+    ) -> impl Future<Output = T> + 'static {
         // Check and invalidate queue and maybe recreate queue
         let queues = QUEUES.read();
         let write_channel = queues

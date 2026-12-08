@@ -72,11 +72,12 @@ use util::{
     time::duration_alt_display,
 };
 use workspace::{
-    CollaboratorId, MultiWorkspace, NewTerminal, PathList, Workspace, path_link::sanitize_path_text,
+    CollaboratorId, MultiWorkspace, NewTerminal, PathList, Workspace,
+    notifications::NotifyTaskExt as _, path_link::sanitize_path_text,
 };
 use zed_actions::agent::{Chat, ToggleModelSelector};
 
-use super::config_options::{ConfigOptionsView, PersistentCodexConfig};
+use super::config_options::{ConfigOptionsView, PersistentThreadConfig};
 use super::entry_view_state::EntryViewState;
 use crate::ModeSelector;
 use crate::ModelSelectorPopover;
@@ -1389,7 +1390,6 @@ impl ConversationView {
 
         let side = crate::agent_sidebar_side(cx);
         let thread_location = "current_worktree";
-        let is_codex = agent.agent_id().as_ref() == agent_servers::CODEX_ID;
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
             let connection = match connect_result.await {
@@ -1445,13 +1445,9 @@ impl ConversationView {
             };
             let result = if let Some(session_id) = resume_session_id.clone() {
                 cx.update(|_, cx| {
-                    let config_options = if is_codex {
-                        PersistentCodexConfig::initial_options(thread_id, cx)
-                            .log_err()
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let config_options = PersistentThreadConfig::initial_options(thread_id, cx)
+                        .log_err()
+                        .unwrap_or_default();
                     if connection.supports_load_session() {
                         connection.clone().open_session_with_config(
                             session_id,
@@ -1516,31 +1512,35 @@ impl ConversationView {
                     Err(error)
                 }
                 Ok(thread) => {
-                    if is_codex {
-                        let config_options = cx
-                            .update(|_, cx| {
-                                connection.session_config_options(thread.read(cx).session_id(), cx)
-                            })
-                            .log_err()
-                            .flatten();
-                        if let Some(options) = config_options {
-                            let config = PersistentCodexConfig { thread_id, options };
-                            if let Err(error) = config.restore(resume_session_id.is_none(), cx).await {
-                                log::warn!("{error:#}");
-                                cx.update(|_, cx| {
-                                    thread.update(cx, |thread, cx| {
-                                        thread.push_notice(
-                                            acp_v2::Notice::new(
-                                                acp_v2::NoticeSeverity::Warning,
-                                                format!("Could not restore Codex thread configuration. {error:#}"),
-                                            ),
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .log_err();
-                            }
+                    let config = thread.read_with(cx, |thread, cx| {
+                        let session_id = thread.session_id();
+                        (
+                            connection.session_config_options(session_id, cx),
+                            connection.session_modes(session_id, cx),
+                        )
+                    });
+                    let restored = match config {
+                        (Some(options), _) => {
+                            PersistentThreadConfig { thread_id, options }
+                                .restore(cx)
+                                .await
                         }
+                        (None, Some(modes)) => {
+                            PersistentThreadConfig::restore_mode(thread_id, modes, cx).await
+                        }
+                        (None, None) => Ok(()),
+                    };
+                    if let Err(error) = restored {
+                        log::warn!("{error:#}");
+                        thread.update(cx, |thread, cx| {
+                            thread.push_notice(
+                                acp_v2::Notice::new(
+                                    acp_v2::NoticeSeverity::Warning,
+                                    format!("Could not restore thread configuration. {error:#}"),
+                                ),
+                                cx,
+                            );
+                        });
                     }
                     Ok(thread)
                 }
@@ -1809,11 +1809,10 @@ impl ConversationView {
         if let Some(config_options) = config_options_provider {
             // Use config options - don't create mode_selector or model_selector
             let agent_server = self.agent.clone();
-            let config_options = if agent_server.agent_id().as_ref() == agent_servers::CODEX_ID
-                && thread.read(cx).parent_session_id().is_none()
+            let config_options = if thread.read(cx).parent_session_id().is_none()
                 && !config_options.is_read_only()
             {
-                Rc::new(PersistentCodexConfig {
+                Rc::new(PersistentThreadConfig {
                     thread_id: self.thread_id,
                     options: config_options,
                 })
@@ -1846,7 +1845,14 @@ impl ConversationView {
                 .session_modes(&session_id, cx)
                 .map(|session_modes| {
                     let fs = self.project.read(cx).fs().clone();
-                    cx.new(|_cx| ModeSelector::new(session_modes, self.agent.clone(), fs))
+                    let thread_id = thread
+                        .read(cx)
+                        .parent_session_id()
+                        .is_none()
+                        .then_some(self.thread_id);
+                    cx.new(|_cx| {
+                        ModeSelector::new(session_modes, self.agent.clone(), fs, thread_id)
+                    })
                 });
         }
 
@@ -2504,12 +2510,34 @@ impl ConversationView {
                     });
                 }
             }
-            AcpThreadEvent::ModeUpdated(_mode) => {
-                // The connection keeps track of the mode
+            AcpThreadEvent::ModeUpdated(mode) => {
+                if !is_subagent
+                    && thread
+                        .read(cx)
+                        .connection()
+                        .session_modes(&session_id, cx)
+                        .is_some()
+                {
+                    PersistentThreadConfig::save_mode(self.thread_id, mode.clone(), cx)
+                        .detach_and_notify_err(self.workspace.clone(), window, cx);
+                }
                 cx.notify();
             }
             AcpThreadEvent::ConfigOptionsUpdated(_) => {
-                // The watch task in ConfigOptionsView handles rebuilding selectors
+                if !is_subagent
+                    && let Some(options) = thread
+                        .read(cx)
+                        .connection()
+                        .session_config_options(&session_id, cx)
+                    && !options.is_read_only()
+                {
+                    PersistentThreadConfig {
+                        thread_id: self.thread_id,
+                        options,
+                    }
+                    .save_current(cx)
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
+                }
                 cx.notify();
             }
             AcpThreadEvent::WorkingDirectoriesUpdated => {
@@ -8281,7 +8309,10 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_resume_without_history_adds_notice(cx: &mut TestAppContext) {
+    async fn test_resume_without_history_remembers_agent_reported_options(cx: &mut TestAppContext) {
+        use crate::config_options::tests::TestSessionConfigOptions;
+        use acp_thread::AgentSessionConfigOptions;
+
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -8294,14 +8325,31 @@ pub(crate) mod tests {
         let connection_store =
             cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
 
+        let defaults = || -> Rc<dyn AgentSessionConfigOptions> {
+            Rc::new(TestSessionConfigOptions::new(vec![
+                acp_v2::SessionConfigOption::select(
+                    "mode",
+                    "Access",
+                    "agent",
+                    vec![
+                        acp_v2::SessionConfigSelectOption::new("agent", "Agent"),
+                        acp_v2::SessionConfigSelectOption::new("full", "Full access"),
+                    ],
+                ),
+            ]))
+        };
+        let options = cx.update(|_, cx| cx.new(|_| defaults()));
+        let thread_id = ThreadId::new();
         let conversation_view = cx.update(|window, cx| {
             cx.new(|cx| {
                 ConversationView::new(
-                    Rc::new(StubAgentServer::new(ResumeOnlyAgentConnection)),
+                    Rc::new(StubAgentServer::new(ResumeOnlyAgentConnection {
+                        options: options.clone(),
+                    })),
                     connection_store,
                     Agent::Custom { id: "Test".into() },
                     Some(acp_v2::SessionId::new("resume-session")),
-                    None,
+                    Some(thread_id),
                     None,
                     None,
                     None,
@@ -8317,11 +8365,45 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        conversation_view.read_with(cx, |view, cx| {
-            let state = view.active_thread().unwrap();
+        let thread = conversation_view.read_with(cx, |view, cx| {
+            let state = view.active_thread().expect("resumed thread");
             assert!(state.read(cx).resumed_without_history);
             assert_eq!(state.read(cx).list_state.item_count(), 0);
+            assert_eq!(
+                PersistentThreadConfig::initial_options(thread_id, cx).expect("first snapshot"),
+                [acp_v2::InitialSessionConfigOption::new(
+                    "mode",
+                    acp_v2::SessionConfigOptionValue::id("agent")
+                )]
+            );
+            state.read(cx).thread.clone()
         });
+
+        let updated = cx
+            .update(|_, cx| {
+                options.read(cx).clone().set_config_option(
+                    "mode".into(),
+                    acp_v2::SessionConfigOptionValue::id("full"),
+                    cx,
+                )
+            })
+            .await
+            .expect("agent updated access");
+        thread.update(cx, |_, cx| {
+            cx.emit(AcpThreadEvent::ConfigOptionsUpdated(updated.clone()))
+        });
+        cx.run_until_parked();
+
+        let _updates = cx.update(|_, cx| {
+            options.update(cx, |options, _| *options = defaults());
+            options.read(cx).clone().watch(cx)
+        });
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            options.read_with(cx, |options, _| options.config_options()),
+            updated
+        );
     }
 
     #[derive(Clone, Default)]
@@ -11555,9 +11637,19 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone)]
-    struct ResumeOnlyAgentConnection;
+    struct ResumeOnlyAgentConnection {
+        options: Entity<Rc<dyn acp_thread::AgentSessionConfigOptions>>,
+    }
 
     impl AgentConnection for ResumeOnlyAgentConnection {
+        fn session_config_options(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            cx: &App,
+        ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+            Some(self.options.read(cx).clone())
+        }
+
         fn agent_id(&self) -> AgentId {
             AgentId::new("resume-only")
         }

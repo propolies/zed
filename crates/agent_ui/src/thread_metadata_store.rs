@@ -1203,7 +1203,7 @@ impl ThreadMetadataStore {
             .try_send(DbOperation::Delete(thread_id))
             .log_err();
         crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
-        crate::config_options::PersistentCodexConfig::delete(thread_id, cx).detach_and_log_err(cx);
+        crate::config_options::PersistentThreadConfig::delete(thread_id, cx).detach_and_log_err(cx);
         cx.notify();
     }
 

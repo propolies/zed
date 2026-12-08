@@ -2,22 +2,26 @@ use acp_thread::AgentSessionModes;
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::AgentServer;
 
+use anyhow::Context as _;
 use fs::Fs;
-use gpui::{Context, Entity, WeakEntity, Window, prelude::*};
+use gpui::{Context, Entity, TaskExt as _, Window, prelude::*};
 
 use std::{rc::Rc, sync::Arc};
 use ui::{
     Button, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tooltip,
     prelude::*,
 };
+use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::{CycleModeSelector, ToggleProfileSelector, ui::documentation_aside_side};
+use crate::{config_options::PersistentThreadConfig, thread_metadata_store::ThreadId};
 
 pub struct ModeSelector {
     connection: Rc<dyn AgentSessionModes>,
     agent_server: Rc<dyn AgentServer>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
     fs: Arc<dyn Fs>,
+    thread_id: Option<ThreadId>,
     setting_mode: bool,
 }
 
@@ -26,12 +30,14 @@ impl ModeSelector {
         session_modes: Rc<dyn AgentSessionModes>,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
+        thread_id: Option<ThreadId>,
     ) -> Self {
         Self {
             connection: session_modes,
             agent_server,
             menu_handle: PopoverMenuHandle::default(),
             fs,
+            thread_id,
             setting_mode: false,
         }
     }
@@ -40,7 +46,7 @@ impl ModeSelector {
         self.menu_handle.clone()
     }
 
-    pub fn cycle_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cycle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let all_modes = self.connection.all_modes();
         if all_modes.is_empty() {
             return;
@@ -54,7 +60,7 @@ impl ModeSelector {
             .unwrap_or(0);
 
         if let Some(next_mode) = all_modes.get((current_index + 1) % all_modes.len()) {
-            self.set_mode(next_mode.value.clone(), cx);
+            self.set_mode(next_mode.value.clone(), window, cx);
         }
     }
 
@@ -62,25 +68,40 @@ impl ModeSelector {
         self.connection.current_mode()
     }
 
-    pub fn set_mode(&mut self, mode: acp::SessionConfigValueId, cx: &mut Context<Self>) {
+    fn set_mode(
+        &mut self,
+        mode: acp::SessionConfigValueId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.agent_server
             .set_default_mode(Some(mode.clone()), self.fs.clone(), cx);
 
-        let task = self.connection.set_mode(mode, cx);
+        let task = self.connection.set_mode(mode.clone(), cx);
+        let thread_id = self.thread_id;
         self.setting_mode = true;
         cx.notify();
 
-        cx.spawn(async move |this: WeakEntity<ModeSelector>, cx| {
-            if let Err(err) = task.await {
-                log::error!("Failed to set session mode: {:?}", err);
-            }
+        let change = cx.spawn(async move |this, cx| {
+            let result = task.await;
             this.update(cx, |this, cx| {
                 this.setting_mode = false;
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+            result.context("Changing agent access mode")?;
+            if let Some(thread_id) = thread_id {
+                cx.update(|cx| PersistentThreadConfig::save_mode(thread_id, mode, cx))
+                    .await
+                    .context("Saving thread access mode")?;
+            }
+            anyhow::Ok(())
+        });
+        if let Some(workspace) = Workspace::for_window(window, cx) {
+            change.detach_and_notify_err(workspace.downgrade(), window, cx);
+        } else {
+            change.detach_and_log_err(cx);
+        }
     }
 
     fn build_context_menu(
@@ -114,10 +135,10 @@ impl ModeSelector {
                 menu.push_item(entry.handler({
                     let mode_id = mode.value;
                     let weak_self = weak_self.clone();
-                    move |_window, cx| {
+                    move |window, cx| {
                         weak_self
                             .update(cx, |this, cx| {
-                                this.set_mode(mode_id.clone(), cx);
+                                this.set_mode(mode_id.clone(), window, cx);
                             })
                             .ok();
                     }
@@ -206,20 +227,26 @@ mod tests {
     use std::{any::Any, cell::RefCell};
 
     #[gpui::test]
-    fn setting_mode_saves_selected_mode_as_default(cx: &mut TestAppContext) {
+    async fn setting_mode_saves_selected_mode_as_default_and_for_thread(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         let agent_server = Rc::new(TestAgentServer::default());
         let session_modes = Rc::new(TestSessionModes::new());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
 
-        cx.update(|cx| {
-            let session_modes: Rc<dyn AgentSessionModes> = session_modes.clone();
-            let agent_server: Rc<dyn AgentServer> = agent_server.clone();
-            let selector = cx.new(|_| ModeSelector::new(session_modes, agent_server, fs));
+        let thread_id = ThreadId::new();
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, cx| {
+                let session_modes: Rc<dyn AgentSessionModes> = session_modes.clone();
+                let agent_server: Rc<dyn AgentServer> = agent_server.clone();
+                let selector =
+                    cx.new(|_| ModeSelector::new(session_modes, agent_server, fs, Some(thread_id)));
 
-            selector.update(cx, |selector, cx| {
-                selector.set_mode(acp::SessionConfigValueId::new("manual"), cx);
-            });
-        });
+                selector.update(cx, |selector, cx| {
+                    selector.set_mode(acp::SessionConfigValueId::new("manual"), window, cx);
+                });
+            })
+            .expect("test window");
 
         assert_eq!(
             agent_server.saved_defaults.lock().as_slice(),
@@ -228,6 +255,18 @@ mod tests {
         assert_eq!(
             session_modes.set_modes.borrow().as_slice(),
             &[acp::SessionConfigValueId::new("manual")]
+        );
+        cx.run_until_parked();
+        let mut window_cx = window
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .expect("test window");
+        let reopened_modes = Rc::new(TestSessionModes::new());
+        PersistentThreadConfig::restore_mode(thread_id, reopened_modes.clone(), &mut window_cx)
+            .await
+            .expect("restore the saved mode");
+        assert_eq!(
+            reopened_modes.current_mode(),
+            acp::SessionConfigValueId::new("manual")
         );
     }
 
@@ -238,7 +277,7 @@ mod tests {
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
         let cx = cx.add_empty_window();
         let selector = cx.new_window_entity(|_window, _cx| {
-            ModeSelector::new(session_modes.clone(), agent_server.clone(), fs)
+            ModeSelector::new(session_modes.clone(), agent_server.clone(), fs, None)
         });
 
         for _ in 0..3 {

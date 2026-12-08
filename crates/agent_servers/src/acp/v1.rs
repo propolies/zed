@@ -1471,57 +1471,6 @@ impl AgentConnection for AcpConnection {
 
             let (modes, config_options) = config_state(response.modes, response.config_options)?;
 
-            let default_mode = self.defaults.mode();
-            if let Some(default_mode) = default_mode {
-                let default_mode = acp::SessionModeId::new(default_mode.0);
-                if let Some(modes) = modes.as_ref() {
-                    let mut modes_ref = modes.borrow_mut();
-                    let has_mode = modes_ref
-                        .available_modes
-                        .iter()
-                        .any(|mode| mode.id == default_mode);
-
-                    if has_mode {
-                        let initial_mode_id = modes_ref.current_mode_id.clone();
-
-                        cx.spawn({
-                            let default_mode = default_mode.clone();
-                            let session_id = response.session_id.clone();
-                            let modes = modes.clone();
-                            let conn = self.connection.clone();
-                            async move |_| {
-                                let result = conn
-                                    .send_request(acp::SetSessionModeRequest::new(
-                                        session_id,
-                                        default_mode,
-                                    ))
-                                    .block_task()
-                                .await
-                                .log_err();
-
-                                if result.is_none() {
-                                    modes.borrow_mut().current_mode_id = initial_mode_id;
-                                }
-                            }
-                        })
-                        .detach();
-
-                        modes_ref.current_mode_id = default_mode;
-                    } else {
-                        let available_modes = modes_ref
-                            .available_modes
-                            .iter()
-                            .map(|mode| format!("- `{}`: {}", mode.id, mode.name))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-
-                        log::warn!(
-                            "`{default_mode}` is not valid {name} mode. Available options:\n{available_modes}",
-                        );
-                    }
-                }
-            }
-
             let session_id = acp_v2::SessionId::new(response.session_id.0);
             let default_config_task = config_options.as_ref().map(|options| {
                 self.apply_default_config_options(&session_id, options, cx)
@@ -1558,16 +1507,27 @@ impl AgentConnection for AcpConnection {
             registered
                 .send(())
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
-            if self.id.as_ref() == CODEX_ID {
-                // The UI restores saved draft choices after session creation.
-                let defaults = self
-                    .sessions
-                    .borrow_mut()
-                    .get_mut(&session_id)
-                    .and_then(|session| session.default_config_task.take());
-                if let Some(defaults) = defaults {
-                    defaults.await;
+            if let Some(default_mode) = self.defaults.mode()
+                && let Some(modes) = cx.update(|cx| self.session_modes(&session_id, cx))
+            {
+                let available_modes = modes.all_modes();
+                if available_modes.iter().any(|mode| mode.value == default_mode) {
+                    cx.update(|cx| modes.set_mode(default_mode, cx)).await.log_err();
+                } else {
+                    let available_modes = available_modes.iter()
+                        .map(|mode| format!("- `{}`: {}", mode.value, mode.name))
+                        .collect::<Vec<_>>().join("\n");
+                    log::warn!("`{default_mode}` is not valid {name} mode. Available options:\n{available_modes}");
                 }
+            }
+            // The UI snapshots new threads and restores saved drafts once this returns.
+            let defaults = self
+                .sessions
+                .borrow_mut()
+                .get_mut(&session_id)
+                .and_then(|session| session.default_config_task.take());
+            if let Some(defaults) = defaults {
+                defaults.await;
             }
             Ok(thread)
         })

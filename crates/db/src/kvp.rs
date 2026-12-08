@@ -108,6 +108,15 @@ impl ScopedKeyValueStore<'_> {
     }
 
     pub async fn write(&self, key: String, value: String) -> anyhow::Result<()> {
+        self.enqueue_write(key, value).await
+    }
+
+    /// Queue the write in call order even if its completion is polled later.
+    pub fn enqueue_write(
+        &self,
+        key: String,
+        value: String,
+    ) -> impl Future<Output = anyhow::Result<()>> + 'static {
         let namespace = self.namespace.to_owned();
         self.store
             .write(move |connection| {
@@ -116,19 +125,23 @@ impl ScopedKeyValueStore<'_> {
                 )?((&namespace, &key, &value))
                 .context("Failed to write to scoped_kv_store")
             })
-            .await
     }
 
     pub async fn delete(&self, key: String) -> anyhow::Result<()> {
+        self.enqueue_delete(key).await
+    }
+
+    pub fn enqueue_delete(
+        &self,
+        key: String,
+    ) -> impl Future<Output = anyhow::Result<()>> + 'static {
         let namespace = self.namespace.to_owned();
-        self.store
-            .write(move |connection| {
-                connection.exec_bound::<(&str, &str)>(
-                    "DELETE FROM scoped_kv_store WHERE namespace = (?) AND key = (?)",
-                )?((&namespace, &key))
-                .context("Failed to delete from scoped_kv_store")
-            })
-            .await
+        self.store.write(move |connection| {
+            connection.exec_bound::<(&str, &str)>(
+                "DELETE FROM scoped_kv_store WHERE namespace = (?) AND key = (?)",
+            )?((&namespace, &key))
+            .context("Failed to delete from scoped_kv_store")
+        })
     }
 
     pub async fn delete_all(&self) -> anyhow::Result<()> {
@@ -218,6 +231,14 @@ mod tests {
         assert_eq!(scope_a.read("key-2").unwrap(), None);
         assert_eq!(scope_a.read("key-3").unwrap(), None);
         assert_eq!(scope_b.read("key-1").unwrap(), Some("value-b1".to_string()));
+
+        let earlier = scope_a.enqueue_write("thread".into(), "first".into());
+        let later = scope_a.enqueue_write("thread".into(), "last".into());
+        let delete = scope_a.enqueue_delete("thread".into());
+        delete.await.unwrap();
+        later.await.unwrap();
+        earlier.await.unwrap();
+        assert_eq!(scope_a.read("thread").unwrap(), None);
     }
 }
 
