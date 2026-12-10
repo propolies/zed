@@ -825,6 +825,7 @@ pub struct ConversationView {
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    pub(crate) initial_config_options: Vec<acp_v2::InitialSessionConfigOption>,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -1158,6 +1159,7 @@ impl ConversationView {
             thread_store,
             thread_id,
             root_session_id: resume_session_id.clone(),
+            initial_config_options: Vec::new(),
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
@@ -1437,8 +1439,14 @@ impl ConversationView {
             }
 
             let mut resumed_without_history = false;
-            let Some((recovering, thread_id)) = this
-                .read_with(cx, |this, _| (this.recovery.is_some(), this.thread_id))
+            let Some((recovering, thread_id, initial_config_options)) = this
+                .read_with(cx, |this, _| {
+                    (
+                        this.recovery.is_some(),
+                        this.thread_id,
+                        this.initial_config_options.clone(),
+                    )
+                })
                 .log_err()
             else {
                 return;
@@ -1482,9 +1490,12 @@ impl ConversationView {
                 .log_err()
             } else {
                 cx.update(|_, cx| {
-                    connection
-                        .clone()
-                        .new_session(project.clone(), session_work_dirs, cx)
+                    connection.clone().new_session_with_config(
+                        project.clone(),
+                        session_work_dirs,
+                        initial_config_options.clone(),
+                        cx,
+                    )
                 })
                 .log_err()
             };
@@ -1493,6 +1504,7 @@ impl ConversationView {
                 return;
             };
 
+            let mut initial_content = initial_content;
             let result = match result.await {
                 Err(error) => {
                     if let Some(auth_required) = AuthRequired::from_error(&error) {
@@ -1519,6 +1531,37 @@ impl ConversationView {
                             connection.session_modes(session_id, cx),
                         )
                     });
+                    if resume_session_id.is_none() && !initial_config_options.is_empty() {
+                        let actual = config
+                            .0
+                            .as_ref()
+                            .map(|options| options.config_options())
+                            .unwrap_or_default();
+                        thread.update(cx, |thread, cx| {
+                            let result = crate::config_options::confirm_initial_options(
+                                &initial_config_options,
+                                &actual,
+                                agent.as_ref(),
+                                project.read(cx).fs().clone(),
+                                cx,
+                            );
+                            if let Err(error) = result {
+                                if let Some(AgentInitialContent::ContentBlock {
+                                    auto_submit, ..
+                                }) = &mut initial_content
+                                {
+                                    *auto_submit = false;
+                                }
+                                thread.push_notice(
+                                    acp_v2::Notice::new(
+                                        acp_v2::NoticeSeverity::Warning,
+                                        error.to_string(),
+                                    ),
+                                    cx,
+                                );
+                            }
+                        });
+                    }
                     let restored = match config {
                         (Some(options), _) => {
                             PersistentThreadConfig { thread_id, options }

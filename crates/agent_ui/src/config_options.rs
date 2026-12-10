@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use acp_thread::{AgentSessionConfigOptions, AgentSessionModes};
 use agent_client_protocol::v2::schema as acp;
@@ -73,13 +73,7 @@ impl PersistentThreadConfig {
         Ok(saved
             .into_iter()
             .map(|(config_id, value)| {
-                let value = match value {
-                    AgentConfigOptionValue::ValueId(id) => acp::SessionConfigOptionValue::id(id),
-                    AgentConfigOptionValue::Boolean(value) => {
-                        acp::SessionConfigOptionValue::boolean(value)
-                    }
-                };
-                acp::InitialSessionConfigOption::new(config_id, value)
+                acp::InitialSessionConfigOption::new(config_id, protocol_value(value))
             })
             .collect())
     }
@@ -322,8 +316,122 @@ fn split_config_options(
     (toolbar, options)
 }
 
+fn protocol_value(value: AgentConfigOptionValue) -> acp::SessionConfigOptionValue {
+    match value {
+        AgentConfigOptionValue::ValueId(id) => acp::SessionConfigOptionValue::id(id),
+        AgentConfigOptionValue::Boolean(value) => acp::SessionConfigOptionValue::boolean(value),
+    }
+}
+
+pub(crate) fn confirm_initial_options(
+    requested: &[acp::InitialSessionConfigOption],
+    actual: &[acp::SessionConfigOption],
+    server: &dyn AgentServer,
+    fs: Arc<dyn Fs>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let mut defaults = Vec::new();
+    for requested in requested {
+        let option = actual
+            .iter()
+            .find(|option| option.config_id == requested.config_id);
+        let value = option.and_then(setting_value_for_config_option);
+        anyhow::ensure!(
+            value.clone().map(protocol_value).as_ref() == Some(&requested.value),
+            "The agent could not apply the requested {}. Review the chat settings before sending.",
+            option.map_or_else(
+                || requested.config_id.to_string(),
+                |option| option.name.clone()
+            )
+        );
+        if value != server.default_config_option(&requested.config_id.0, cx) {
+            defaults.push((&requested.config_id, value));
+        }
+    }
+    for (id, value) in defaults {
+        server.set_default_config_option(&id.0, value, fs.clone(), cx);
+    }
+    Ok(())
+}
+
+struct NewSessionOptions {
+    options: RefCell<Vec<acp::SessionConfigOption>>,
+    format: acp_thread::AgentDescriptionFormat,
+    updates: RefCell<watch::Sender<()>>,
+}
+
+impl NewSessionOptions {
+    fn select(option: &mut acp::SessionConfigOption, value: acp::SessionConfigOptionValue) -> bool {
+        match (&mut option.kind, value) {
+            (
+                acp::SessionConfigKind::Select(select),
+                acp::SessionConfigOptionValue::Id { value },
+            ) if find_option_name(&select.options, &value).is_some() => {
+                select.current_value = value;
+            }
+            (
+                acp::SessionConfigKind::Boolean(boolean),
+                acp::SessionConfigOptionValue::Boolean { value },
+            ) => {
+                boolean.current_value = value;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl AgentSessionConfigOptions for NewSessionOptions {
+    fn config_options(&self) -> Vec<acp::SessionConfigOption> {
+        self.options.borrow().clone()
+    }
+
+    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+        self.format
+    }
+
+    fn set_config_option(
+        &self,
+        config_id: acp::SessionConfigId,
+        value: acp::SessionConfigOptionValue,
+        _: &mut App,
+    ) -> Task<anyhow::Result<Vec<acp::SessionConfigOption>>> {
+        let mut options = self.options.borrow_mut();
+        if !options
+            .iter_mut()
+            .find(|option| option.config_id == config_id)
+            .is_some_and(|option| Self::select(option, value))
+        {
+            return Task::ready(Err(anyhow::anyhow!("Unavailable choice for {config_id}")));
+        }
+        self.updates.borrow_mut().send(()).log_err();
+        Task::ready(Ok(options.clone()))
+    }
+
+    fn watch(&self, _: &mut App) -> Option<watch::Receiver<()>> {
+        Some(self.updates.borrow().receiver())
+    }
+}
+
+#[derive(Clone)]
+enum ConfigOptionsSource {
+    Session(Rc<dyn AgentSessionConfigOptions>),
+    NewSession(Rc<NewSessionOptions>),
+}
+
+impl std::ops::Deref for ConfigOptionsSource {
+    type Target = dyn AgentSessionConfigOptions;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Session(options) => options.as_ref(),
+            Self::NewSession(options) => options.as_ref(),
+        }
+    }
+}
+
 pub struct ConfigOptionsView {
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     selectors: Vec<Entity<ConfigOptionSelector>>,
     has_overflow: bool,
     overflow_menu: PopoverMenuHandle<ContextMenu>,
@@ -335,6 +443,22 @@ pub struct ConfigOptionsView {
 impl ConfigOptionsView {
     pub fn new(
         config_options: Rc<dyn AgentSessionConfigOptions>,
+        agent_server: Rc<dyn AgentServer>,
+        fs: Arc<dyn Fs>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            ConfigOptionsSource::Session(config_options),
+            agent_server,
+            fs,
+            window,
+            cx,
+        )
+    }
+
+    fn build(
+        config_options: ConfigOptionsSource,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
         window: &mut Window,
@@ -364,6 +488,65 @@ impl ConfigOptionsView {
             fs,
             _refresh_task: refresh_task,
         }
+    }
+
+    pub fn for_new_session(
+        options: Vec<acp::SessionConfigOption>,
+        format: acp_thread::AgentDescriptionFormat,
+        agent_server: Rc<dyn AgentServer>,
+        fs: Arc<dyn Fs>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (mut options, _) = split_config_options(options, false);
+        for option in &mut options {
+            if let Some(value) = agent_server.default_config_option(&option.config_id.0, cx) {
+                NewSessionOptions::select(option, protocol_value(value));
+            }
+        }
+        let options = Rc::new(NewSessionOptions {
+            options: RefCell::new(options),
+            format,
+            updates: RefCell::new(watch::channel(()).0),
+        });
+        Self::build(
+            ConfigOptionsSource::NewSession(options),
+            agent_server,
+            fs,
+            window,
+            cx,
+        )
+    }
+
+    pub fn initial_config_options(&self) -> Vec<acp::InitialSessionConfigOption> {
+        let mut options = self.config_options.config_options();
+        // Changing access or model can reset the dependent reasoning and speed choices.
+        options.sort_by_key(|option| match option.category {
+            Some(acp::SessionConfigOptionCategory::Mode) => 0,
+            Some(acp::SessionConfigOptionCategory::Model) => 1,
+            _ => 2,
+        });
+        options
+            .into_iter()
+            .filter_map(|option| {
+                let value = setting_value_for_config_option(&option)?;
+                Some(acp::InitialSessionConfigOption::new(
+                    option.config_id,
+                    protocol_value(value),
+                ))
+            })
+            .collect()
+    }
+
+    pub fn has_open_menu(&self, cx: &App) -> bool {
+        self.overflow_menu.is_deployed()
+            || self.selectors.iter().any(|selector| {
+                selector
+                    .read(cx)
+                    .picker_handle
+                    .as_ref()
+                    .is_some_and(PopoverMenuHandle::is_deployed)
+            })
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -562,7 +745,7 @@ impl ConfigOptionsView {
     }
 
     fn build_selectors(
-        config_options: &Rc<dyn AgentSessionConfigOptions>,
+        config_options: &ConfigOptionsSource,
         agent_server: &Rc<dyn AgentServer>,
         fs: &Arc<dyn Fs>,
         window: &mut Window,
@@ -703,14 +886,17 @@ impl Render for ConfigOptionsView {
             .children(
                 self.selectors
                     .iter()
-                    .filter(|selector| !selector.read(cx).is_response_control)
+                    .filter(|selector| {
+                        matches!(&self.config_options, ConfigOptionsSource::NewSession(_))
+                            || !selector.read(cx).is_response_control
+                    })
                     .cloned(),
             )
     }
 }
 
 struct ConfigOptionSelector {
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     config_id: acp::SessionConfigId,
     is_response_control: bool,
     agent_server: Rc<dyn AgentServer>,
@@ -721,7 +907,7 @@ struct ConfigOptionSelector {
 
 impl ConfigOptionSelector {
     fn new(
-        config_options: Rc<dyn AgentSessionConfigOptions>,
+        config_options: ConfigOptionsSource,
         option: acp::SessionConfigOption,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
@@ -1008,7 +1194,7 @@ fn truncate_value_name(value_name: &str) -> String {
 }
 
 fn build_config_option_picker(
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     option: &acp::SessionConfigOption,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
@@ -1060,7 +1246,7 @@ struct ConfigOptionValue {
 }
 
 struct ConfigOptionPickerDelegate {
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     config_id: acp::SessionConfigId,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
@@ -1075,7 +1261,7 @@ struct ConfigOptionPickerDelegate {
 
 impl ConfigOptionPickerDelegate {
     fn new(
-        config_options: Rc<dyn AgentSessionConfigOptions>,
+        config_options: ConfigOptionsSource,
         config_id: acp::SessionConfigId,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
@@ -1387,7 +1573,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
 }
 
 fn extract_options(
-    config_options: &Rc<dyn AgentSessionConfigOptions>,
+    config_options: &ConfigOptionsSource,
     config_id: &acp::SessionConfigId,
 ) -> Vec<ConfigOptionValue> {
     let Some(option) = config_options
@@ -1427,7 +1613,7 @@ fn extract_options(
 }
 
 fn get_current_select_value(
-    config_options: &Rc<dyn AgentSessionConfigOptions>,
+    config_options: &ConfigOptionsSource,
     config_id: &acp::SessionConfigId,
 ) -> Option<acp::SessionConfigValueId> {
     config_options
@@ -1441,7 +1627,7 @@ fn get_current_select_value(
 }
 
 fn set_config_option_and_default(
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     agent_server: Rc<dyn AgentServer>,
     config_id: acp::SessionConfigId,
     value: acp::SessionConfigOptionValue,
@@ -1470,10 +1656,11 @@ fn set_config_option_and_default(
             }
         };
         // Saving the request would make rejected or normalized choices future defaults.
-        if let Some(value) = options
-            .iter()
-            .find(|option| option.config_id == config_id)
-            .and_then(setting_value_for_config_option)
+        if matches!(config_options, ConfigOptionsSource::Session(_))
+            && let Some(value) = options
+                .iter()
+                .find(|option| option.config_id == config_id)
+                .and_then(setting_value_for_config_option)
         {
             cx.update(|cx| {
                 agent_server.set_default_config_option(config_id.0.as_ref(), Some(value), fs, cx);
@@ -1484,7 +1671,7 @@ fn set_config_option_and_default(
 }
 
 fn toggle_boolean_config_option(
-    config_options: Rc<dyn AgentSessionConfigOptions>,
+    config_options: ConfigOptionsSource,
     agent_server: Rc<dyn AgentServer>,
     config_id: acp::SessionConfigId,
     fs: Arc<dyn Fs>,
@@ -1789,6 +1976,110 @@ pub(crate) mod tests {
             ids(overflow),
             ["extra-mode", "another-model", "speed-select", "tools"]
         );
+    }
+
+    #[gpui::test]
+    fn new_task_options_start_from_chat_defaults_and_keep_edits_local(cx: &mut TestAppContext) {
+        use acp::SessionConfigOptionCategory::*;
+        cx.update(init_test_ui);
+        let server = Rc::new(TestAgentServer::default());
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let select = |id, category, first, second| {
+            acp::SessionConfigOption::select(
+                id,
+                id,
+                first,
+                vec![
+                    acp::SessionConfigSelectOption::new(first, first),
+                    acp::SessionConfigSelectOption::new(second, second),
+                ],
+            )
+            .category(category)
+        };
+        let advertised = vec![
+            select("thinking", ThoughtLevel, "low", "high"),
+            acp::SessionConfigOption::boolean("fast", "Fast", false).category(Speed),
+            select("model", Model, "small", "large"),
+            select("access", Mode, "review", "auto"),
+            acp::SessionConfigOption::boolean("extra", "Extra", true),
+        ];
+        let saved = vec![
+            (
+                "model".to_string(),
+                Some(AgentConfigOptionValue::ValueId("large".into())),
+            ),
+            (
+                "thinking".to_string(),
+                Some(AgentConfigOptionValue::ValueId("retired".into())),
+            ),
+        ];
+        *server.saved_defaults.lock() = saved.clone();
+        let (view, cx) = cx.add_window_view({
+            let server = server.clone();
+            let fs = fs.clone();
+            let advertised = advertised.clone();
+            move |window, cx| {
+                ConfigOptionsView::for_new_session(
+                    advertised,
+                    Default::default(),
+                    server,
+                    fs,
+                    window,
+                    cx,
+                )
+            }
+        });
+        cx.run_until_parked();
+        let snapshot = view.read_with(cx, |view, _| view.initial_config_options());
+        assert_eq!(
+            snapshot,
+            [
+                acp::InitialSessionConfigOption::new(
+                    "access",
+                    acp::SessionConfigOptionValue::id("review")
+                ),
+                acp::InitialSessionConfigOption::new(
+                    "model",
+                    acp::SessionConfigOptionValue::id("large")
+                ),
+                acp::InitialSessionConfigOption::new(
+                    "fast",
+                    acp::SessionConfigOptionValue::boolean(false)
+                ),
+                acp::InitialSessionConfigOption::new(
+                    "thinking",
+                    acp::SessionConfigOptionValue::id("low")
+                ),
+            ]
+        );
+        let speed = cx
+            .debug_bounds("ICON-FastForwardOff")
+            .expect("task speed control");
+        cx.simulate_click(speed.center(), Modifiers::default());
+        let chosen = view.read_with(cx, |view, _| view.initial_config_options());
+        assert_eq!(
+            chosen
+                .iter()
+                .find(|option| option.config_id.0.as_ref() == "fast")
+                .expect("task speed")
+                .value,
+            acp::SessionConfigOptionValue::boolean(true)
+        );
+        assert_eq!(*server.saved_defaults.lock(), saved);
+        cx.update(|_, cx| {
+            assert!(
+                confirm_initial_options(&chosen, &advertised, server.as_ref(), fs.clone(), cx)
+                    .is_err()
+            );
+            assert_eq!(*server.saved_defaults.lock(), saved);
+            let actual = view.read(cx).config_options.config_options();
+            confirm_initial_options(&chosen, &actual, server.as_ref(), fs, cx)
+                .expect("accepted choices");
+            assert_eq!(
+                server.default_config_option("fast", cx),
+                Some(AgentConfigOptionValue::Boolean(true))
+            );
+        });
     }
 
     #[gpui::test]
@@ -2483,7 +2774,7 @@ pub(crate) mod tests {
         let error = cx
             .update(|window, cx| {
                 set_config_option_and_default(
-                    config_options.clone(),
+                    ConfigOptionsSource::Session(config_options.clone()),
                     agent_server.clone(),
                     "fast".into(),
                     acp::SessionConfigOptionValue::boolean(false),
@@ -2567,6 +2858,20 @@ pub(crate) mod tests {
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
+        }
+
+        fn default_config_option(
+            &self,
+            config_id: &str,
+            _: &App,
+        ) -> Option<AgentConfigOptionValue> {
+            self.saved_defaults
+                .lock()
+                .iter()
+                .rev()
+                .find(|(id, _)| id == config_id)?
+                .1
+                .clone()
         }
 
         fn set_default_config_option(

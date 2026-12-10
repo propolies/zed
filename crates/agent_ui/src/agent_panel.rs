@@ -1063,6 +1063,8 @@ pub struct CreateThreadOptions {
     /// Model override, as `provider/model-id`. Only applied when the thread
     /// uses the native Zed agent.
     pub model: Option<String>,
+    /// ACP options to apply before submitting the initial prompt.
+    pub config_options: Vec<acp_v2::InitialSessionConfigOption>,
     /// Working directories to attach to the new thread (e.g., the path of a
     /// freshly-created sibling worktree). When `None`, the thread inherits
     /// the project's default path list.
@@ -3409,6 +3411,9 @@ impl AgentPanel {
             window,
             cx,
         );
+        thread.conversation_view.update(cx, |view, _| {
+            view.initial_config_options = options.config_options;
+        });
         if let Some(original) = saved_selected_agent {
             self.set_selected_agent_and_persist(original, cx);
         }
@@ -5227,7 +5232,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 initial_content: Some(initial_content),
                 agent: agent_choice.clone(),
                 model: request.model.clone(),
-                work_dirs: None,
+                ..Default::default()
             };
 
             // If the caller asked for a fresh worktree, open a new workspace

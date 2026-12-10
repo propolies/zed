@@ -1391,6 +1391,43 @@ impl AgentConnection for AcpV2Connection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_config(project, work_dirs, Vec::new(), cx)
+    }
+
+    fn new_session_options(
+        &self,
+        project: &Entity<Project>,
+        work_dirs: &PathList,
+        cx: &App,
+    ) -> Task<Result<Vec<acp::SessionConfigOption>>> {
+        if !self.supports_initial_config_options(cx) {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let path_style = project.read(cx).path_style(cx);
+        let context = match self
+            .session_context(Vec::new(), work_dirs, |path| path_style.is_absolute(path))
+        {
+            Ok(context) => context,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = self
+            .connection
+            .send_request(
+                acp::SessionOptionsRequest::new(context.cwd)
+                    .additional_directories(context.additional_directories),
+            )
+            .block_task();
+        cx.foreground_executor()
+            .spawn(async move { Ok(request.await?.config_options) })
+    }
+
+    fn new_session_with_config(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        config_options: Vec<acp::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
             mcp_configurations_for_project(&project, cx),
@@ -1403,10 +1440,20 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        let use_defaults = config_options.is_empty();
         if self.supports_initial_config_options(cx) {
-            // `apply_new_session_defaults` still runs after creation, so defaults the agent
-            // ignored here (for example, ones that depend on another option) get another chance.
-            request = request.config_options(self.initial_config_options(cx));
+            let mut initial_options = self.initial_config_options(cx);
+            initial_options.retain(|default| {
+                !config_options
+                    .iter()
+                    .any(|option| option.config_id == default.config_id)
+            });
+            initial_options.extend(config_options);
+            request = request.config_options(initial_options);
+        } else if !use_defaults {
+            return Task::ready(Err(anyhow!(
+                "This agent does not support initial session options"
+            )));
         }
         let request = self.connection.prepare_request(request);
         let request_id = request.id().clone();
@@ -1529,7 +1576,9 @@ impl AgentConnection for AcpV2Connection {
             });
             // Further requests must follow the creation acknowledgement, not await
             // later SDK traffic inside its ordered response callback.
-            self.apply_new_session_defaults(&thread, cx).await?;
+            if use_defaults {
+                self.apply_new_session_defaults(&thread, cx).await?;
+            }
             abandoned.abort();
             Ok(thread)
         })
@@ -2186,6 +2235,10 @@ mod tests {
     }
 
     struct SessionHarness {
+        options_requests: async_channel::Receiver<(
+            acp::SessionOptionsRequest,
+            Responder<acp::SessionOptionsResponse>,
+        )>,
         client: Rc<AcpV2Connection>,
         project: Entity<Project>,
         prompts: async_channel::Receiver<(acp::PromptRequest, Responder<acp::PromptResponse>)>,
@@ -2241,6 +2294,7 @@ mod tests {
                 .await;
             let project = Project::test(filesystem, [session_path("a").as_path()], cx).await;
             let (new_sender, new_requests) = async_channel::unbounded();
+            let (options_sender, options_requests) = async_channel::unbounded();
             let (new_responses, new_received) = async_channel::unbounded::<
                 Result<acp::NewSessionResponse, agent_client_protocol::Error>,
             >();
@@ -2279,6 +2333,15 @@ mod tests {
                                 )
                                 .capabilities(capabilities.clone()),
                             )
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::SessionOptionsRequest, responder, _| {
+                            options_sender
+                                .try_send((request, responder))
+                                .expect("options receiver");
+                            Ok(())
                         },
                         agent_client_protocol::on_receive_request!(),
                     )
@@ -2432,6 +2495,7 @@ mod tests {
                 prompts,
                 cancellations,
                 new_requests,
+                options_requests,
                 new_responses,
                 new_replies,
                 hold_new_responses,
@@ -3323,6 +3387,85 @@ mod tests {
             .respond(acp::ResumeSessionResponse::new())
             .expect("resume response");
         let _thread = bounded(loading, cx).await.expect("loaded session");
+        assert!(harness.config_requests.is_empty());
+    }
+
+    #[gpui::test]
+    async fn new_task_options_are_previewed_and_sent_to_the_new_session(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new().session(
+                acp::SessionCapabilities::new().options(acp::SessionOptionsCapabilities::new()),
+            ),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        let work_dirs = PathList::new(&[session_path("a")]);
+        let preview = cx.update(|cx| {
+            harness
+                .client
+                .new_session_options(&harness.project, &work_dirs, cx)
+        });
+        let (request, response) = bounded(harness.options_requests.recv(), cx)
+            .await
+            .expect("preview request");
+        assert_eq!(request.cwd, session_path("a").into());
+        assert!(request.session_id.is_none());
+        let offered = vec![acp::SessionConfigOption::boolean("fast", "Fast", false)];
+        response
+            .respond(acp::SessionOptionsResponse::new().config_options(offered.clone()))
+            .expect("preview response");
+        assert_eq!(bounded(preview, cx).await.expect("preview"), offered);
+        assert!(harness.new_requests.is_empty());
+
+        set_startup_defaults(
+            HashMap::from_iter([
+                (
+                    "fast".into(),
+                    settings::AgentConfigOptionValue::Boolean(false),
+                ),
+                (
+                    "extra".into(),
+                    settings::AgentConfigOptionValue::Boolean(true),
+                ),
+            ]),
+            cx,
+        );
+        let chosen = vec![acp::InitialSessionConfigOption::new(
+            "fast",
+            acp::SessionConfigOptionValue::boolean(true),
+        )];
+        let mut creation = cx.update(|cx| {
+            harness.client.clone().new_session_with_config(
+                harness.project.clone(),
+                work_dirs,
+                chosen.clone(),
+                cx,
+            )
+        });
+        let (request, _) = harness.new_request(&mut creation, cx).await;
+        assert_eq!(
+            request.config_options,
+            [
+                acp::InitialSessionConfigOption::new(
+                    "extra",
+                    acp::SessionConfigOptionValue::boolean(true)
+                ),
+                acp::InitialSessionConfigOption::new(
+                    "fast",
+                    acp::SessionConfigOptionValue::boolean(true)
+                ),
+            ]
+        );
+        harness
+            .new_responses
+            .try_send(Ok(initial_response().config_options(vec![
+                acp::SessionConfigOption::boolean("fast", "Fast", true),
+            ])))
+            .expect("new response");
+        bounded(creation, cx).await.expect("initialized");
         assert!(harness.config_requests.is_empty());
     }
 

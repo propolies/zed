@@ -1400,6 +1400,41 @@ impl AgentConnection for AcpConnection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_config(project, work_dirs, Vec::new(), cx)
+    }
+
+    fn new_session_options(
+        &self,
+        _project: &Entity<Project>,
+        work_dirs: &PathList,
+        cx: &App,
+    ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+        if !self.agent_supports_initial_config_options(cx) {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let directories = match self.session_directories_from_work_dirs(work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = self
+            .connection
+            .send_request(
+                acp::SessionOptionsRequest::new(directories.cwd)
+                    .additional_directories(directories.additional_directories),
+            )
+            .block_task();
+        cx.foreground_executor().spawn(async move {
+            acp_thread::config_options::from_v1(request.await?.config_options.unwrap_or_default())
+        })
+    }
+
+    fn new_session_with_config(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        config_options: Vec<acp_v2::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         let directories = match self.session_directories_from_work_dirs(&work_dirs) {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
@@ -1407,15 +1442,28 @@ impl AgentConnection for AcpConnection {
         let name = self.id.0.clone();
         let mcp_servers = mcp_servers_for_project(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
+        let use_defaults = config_options.is_empty();
+        if !use_defaults && !sends_initial_config_options {
+            return Task::ready(Err(anyhow!(
+                "This agent does not support initial session options"
+            )));
+        }
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
             if sends_initial_config_options {
-                // The default-application pass below still runs, so defaults the agent ignored
-                // here (for example, ones that depend on another option) get another chance.
-                request = request.config_options(self.defaults.initial_config_options());
+                let mut initial_options = self.defaults.initial_config_options();
+                let explicit_options = config_options
+                    .into_iter()
+                    .map(initial_option_to_v1)
+                    .collect::<Result<Vec<_>>>()?;
+                initial_options.retain(|default| {
+                    !explicit_options.iter().any(|option| option.config_id == default.config_id)
+                });
+                initial_options.extend(explicit_options);
+                request = request.config_options(initial_options);
             }
             let request = self.connection.prepare_request(request);
             let cancellation = request.cancellation_handle();
@@ -1472,9 +1520,9 @@ impl AgentConnection for AcpConnection {
             let (modes, config_options) = config_state(response.modes, response.config_options)?;
 
             let session_id = acp_v2::SessionId::new(response.session_id.0);
-            let default_config_task = config_options.as_ref().map(|options| {
-                self.apply_default_config_options(&session_id, options, cx)
-            });
+            let default_config_task = config_options.as_ref()
+                .filter(|_| use_defaults)
+                .map(|options| self.apply_default_config_options(&session_id, options, cx));
 
             let action_log = cx.new(|_| ActionLog::new(project.clone()));
             let thread: Entity<AcpThread> = cx.new(|cx| {
@@ -1507,7 +1555,7 @@ impl AgentConnection for AcpConnection {
             registered
                 .send(())
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
-            if let Some(default_mode) = self.defaults.mode()
+            if use_defaults && let Some(default_mode) = self.defaults.mode()
                 && let Some(modes) = cx.update(|cx| self.session_modes(&session_id, cx))
             {
                 let available_modes = modes.all_modes();
@@ -1598,22 +1646,15 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let config_options: Vec<_> = if !config_options.is_empty()
-            && self.agent_supports_initial_config_options(cx)
-        {
-            config_options
-                .into_iter()
-                .filter_map(|option| {
-                    let value = acp_thread::config_options::value_to_v1(option.value).log_err()?;
-                    Some(acp::InitialSessionConfigOption::new(
-                        option.config_id.0,
-                        value,
-                    ))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let config_options: Vec<_> =
+            if !config_options.is_empty() && self.agent_supports_initial_config_options(cx) {
+                config_options
+                    .into_iter()
+                    .filter_map(|option| initial_option_to_v1(option).log_err())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let mcp_servers = mcp_servers_for_project(&project, cx);
         self.open_or_create_session(
             session_id,
@@ -10208,6 +10249,15 @@ fn mcp_servers_for_project(project: &Entity<Project>, cx: &App) -> Vec<acp::McpS
             ),
         })
         .collect()
+}
+
+fn initial_option_to_v1(
+    option: acp_v2::InitialSessionConfigOption,
+) -> Result<acp::InitialSessionConfigOption> {
+    Ok(acp::InitialSessionConfigOption::new(
+        option.config_id.0,
+        acp_thread::config_options::value_to_v1(option.value)?,
+    ))
 }
 
 fn config_state(

@@ -125,6 +125,33 @@ pub trait AgentConnection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>>;
 
+    /// Preview the options offered for these directories without creating a session.
+    fn new_session_options(
+        &self,
+        _project: &Entity<Project>,
+        _work_dirs: &PathList,
+        _cx: &App,
+    ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+        Task::ready(Ok(Vec::new()))
+    }
+
+    /// Apply these explicit choices on top of agent defaults when starting the session.
+    fn new_session_with_config(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        config_options: Vec<acp_v2::InitialSessionConfigOption>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        if config_options.is_empty() {
+            self.new_session(project, work_dirs, cx)
+        } else {
+            Task::ready(Err(anyhow::anyhow!(
+                "This agent does not support initial session options"
+            )))
+        }
+    }
+
     /// Whether this agent supports loading existing sessions.
     fn supports_load_session(&self) -> bool {
         false

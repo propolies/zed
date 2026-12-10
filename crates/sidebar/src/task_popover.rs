@@ -1,6 +1,9 @@
 use agent_client_protocol::v2::schema as acp;
 use agent_ui::thread_metadata_store::ThreadMetadata;
-use agent_ui::{Agent, AgentInitialContent, AgentPanel, AgentThreadSource, CreateThreadOptions};
+use agent_ui::{
+    Agent, AgentInitialContent, AgentPanel, AgentThreadSource, ConfigOptionsView,
+    CreateThreadOptions,
+};
 use anyhow::{Context as _, Result, bail};
 use context_server::{ContextServerId, protocol::InitializedContextServerProtocol, types};
 use editor::Editor;
@@ -16,6 +19,12 @@ use ui::prelude::*;
 use util::ResultExt;
 use workspace::{Toast, Workspace, notifications::NotificationId};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget};
+
+fn task_agent() -> Agent {
+    Agent::Custom {
+        id: "codex-acp".into(),
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +68,12 @@ struct ThreadContinuation {
     sidebar: WeakEntity<super::Sidebar>,
 }
 
+enum TaskOptions {
+    Loading { _task: gpui::Task<()> },
+    Ready(Entity<ConfigOptionsView>),
+    Unavailable(String),
+}
+
 pub(super) struct TaskPopover {
     workspace: WeakEntity<Workspace>,
     store: Entity<ContextServerStore>,
@@ -71,6 +86,7 @@ pub(super) struct TaskPopover {
     sign_in_requested: bool,
     error: Option<String>,
     continuation: Option<ThreadContinuation>,
+    task_options: Option<TaskOptions>,
     _subscription: Subscription,
     _branch_subscription: Subscription,
     _notes_subscription: Subscription,
@@ -117,7 +133,61 @@ impl TaskPopover {
         cx: &mut App,
     ) -> Entity<Self> {
         let project = workspace.read(cx).project().clone();
-        cx.new(|cx| Self::new(workspace, project, window, cx))
+        cx.new(|cx| {
+            let mut popover = Self::new(workspace.clone(), project.clone(), window, cx);
+            popover.task_options = Some(Self::load_task_options(&workspace, project, window, cx));
+            popover
+        })
+    }
+
+    fn load_task_options(
+        workspace: &Entity<Workspace>,
+        project: Entity<project::Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TaskOptions {
+        let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return TaskOptions::Unavailable("Agent panel is unavailable".into());
+        };
+        let agent = task_agent();
+        let fs = project.read(cx).fs().clone();
+        let panel = panel.read(cx);
+        let server = agent.server(fs.clone(), panel.thread_store().clone());
+        let entry = panel.connection_store().clone().update(cx, |store, cx| {
+            store.request_connection(agent, server.clone(), cx)
+        });
+        let connection = entry.read(cx).wait_for_connection();
+        let work_dirs = project.read(cx).default_path_list(cx);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result: Result<_> = async {
+                let connection = connection.await?.connection;
+                let options = cx
+                    .update(|_, cx| connection.new_session_options(&project, &work_dirs, cx))?
+                    .await?;
+                Ok((options, connection.description_format()))
+            }
+            .await;
+            this.update_in(cx, |this, window, cx| {
+                this.task_options = Some(match result {
+                    Ok((options, format)) if !options.is_empty() => {
+                        TaskOptions::Ready(cx.new(|cx| {
+                            ConfigOptionsView::for_new_session(
+                                options, format, server, fs, window, cx,
+                            )
+                        }))
+                    }
+                    Ok(_) => TaskOptions::Unavailable(
+                        "Codex uses its chat defaults for this task.".into(),
+                    ),
+                    Err(error) => {
+                        TaskOptions::Unavailable(format!("Could not load Codex options. {error:#}"))
+                    }
+                });
+                cx.notify();
+            })
+            .ok();
+        });
+        TaskOptions::Loading { _task: task }
     }
 
     fn new(
@@ -166,12 +236,17 @@ impl TaskPopover {
             sign_in_requested: false,
             error: None,
             continuation: None,
+            task_options: None,
             _subscription: subscription,
             _branch_subscription: branch_subscription,
             _notes_subscription: notes_subscription,
         };
         this.find_server(cx);
         this
+    }
+
+    fn has_open_options_menu(&self, cx: &App) -> bool {
+        matches!(&self.task_options, Some(TaskOptions::Ready(options)) if options.read(cx).has_open_menu(cx))
     }
 
     fn find_server(&mut self, cx: &App) {
@@ -378,13 +453,10 @@ impl TaskPopover {
                 }
                 let prompt = continuation_prompt(&issues, &branches, &notes);
                 panel.update_in(cx, |panel, window, cx| {
-                        let agent = Agent::Custom {
-                            id: "codex-acp".into(),
-                        };
                         panel.create_thread_with_options(
                             CreateThreadOptions {
                                 title: Some(metadata.display_title()),
-                                agent: Some(agent),
+                                agent: Some(task_agent()),
                                 work_dirs: Some(metadata.folder_paths().clone()),
                                 initial_content: Some(AgentInitialContent::ContentBlock {
                                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
@@ -459,6 +531,11 @@ impl TaskPopover {
                 return;
             }
         };
+        let config_options = match &self.task_options {
+            Some(TaskOptions::Ready(options)) => options.read(cx).initial_config_options(),
+            Some(TaskOptions::Loading { .. }) => return,
+            _ => Vec::new(),
+        };
         let notes = self.notes.read(cx).text(cx);
         let task_identifier = identifier.clone();
         self.busy = true;
@@ -516,15 +593,13 @@ impl TaskPopover {
                         .panel::<AgentPanel>(cx)
                         .context("Agent panel is unavailable")?;
                     panel.update(cx, |panel, cx| {
-                        let agent = Agent::Custom {
-                            id: "codex-acp".into(),
-                        };
                         let title: SharedString =
                             format!("{}: {}", issue.identifier(), issue.title).into();
                         panel.create_thread_with_options(
                             CreateThreadOptions {
                                 title: Some(title),
-                                agent: Some(agent),
+                                agent: Some(task_agent()),
+                                config_options,
                                 initial_content: Some(AgentInitialContent::ContentBlock {
                                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
                                         issue_prompt(&issue, plan, &notes),
@@ -739,6 +814,7 @@ impl Render for TaskPopover {
             .and_then(|id| self.store.read(cx).status_for_server(id));
         let connected = matches!(status, Some(ContextServerStatus::Running));
         let empty = self.branch.read(cx).text(cx).trim().is_empty();
+        let loading_options = matches!(self.task_options, Some(TaskOptions::Loading { .. }));
         let needs_linear = self.continuation.as_ref().is_none_or(|continuation| {
             continuation
                 .branches
@@ -799,7 +875,7 @@ impl Render for TaskPopover {
                     .child(
                         Button::new("start-linear-task", "Start")
                             .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
-                            .disabled(self.busy || !connected || empty)
+                            .disabled(self.busy || !connected || empty || loading_options)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.launch(false, window, cx)),
                             ),
@@ -816,6 +892,17 @@ impl Render for TaskPopover {
                     ),
             )
         };
+        if let Some(options) = &self.task_options {
+            content = match options {
+                TaskOptions::Ready(options) => content.child(options.clone()),
+                TaskOptions::Loading { .. } => {
+                    content.child(Label::new("Loading Codex options…").size(LabelSize::Small))
+                }
+                TaskOptions::Unavailable(message) => {
+                    content.child(Label::new(message.clone()).size(LabelSize::Small))
+                }
+            };
+        }
         if self.planning {
             content =
                 content
@@ -844,7 +931,7 @@ impl Render for TaskPopover {
                             .child(
                                 Button::new("discuss-linear-task", "Discuss with Codex")
                                     .start_icon(Icon::new(IconName::ListTodo).size(IconSize::Small))
-                                    .disabled(self.busy || !connected || empty)
+                                    .disabled(self.busy || !connected || empty || loading_options)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.launch(true, window, cx)
                                     })),
@@ -892,7 +979,9 @@ impl Render for TaskPopover {
             .when(self.planning || self.continuation.is_some(), |this| {
                 this.capture_action(cx.listener(
                     |this, _: &editor::actions::Newline, window, cx| {
-                        if this.continuation.is_some() {
+                        if this.has_open_options_menu(cx) {
+                            cx.propagate();
+                        } else if this.continuation.is_some() {
                             this.launch_continuation(window, cx);
                         } else {
                             this.launch(true, window, cx);
@@ -901,7 +990,9 @@ impl Render for TaskPopover {
                 ))
             })
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                if this.continuation.is_some() {
+                if this.has_open_options_menu(cx) {
+                    cx.propagate();
+                } else if this.continuation.is_some() {
                     this.launch_continuation(window, cx);
                 } else {
                     this.launch(this.planning, window, cx);
@@ -911,12 +1002,12 @@ impl Render for TaskPopover {
             .p_2()
             .elevation_3(cx)
             .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
-                if !this.busy {
+                if !this.busy && !this.has_open_options_menu(cx) {
                     cx.emit(DismissEvent);
                 }
             }))
             .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                if !this.busy {
+                if !this.busy && !this.has_open_options_menu(cx) {
                     cx.emit(DismissEvent);
                 }
             }))
@@ -978,6 +1069,60 @@ mod tests {
             assert_eq!(popover.notes.read(cx).text(cx), "plan first");
             assert!(popover.error.is_none());
         });
+        let options = popover.update_in(cx, |popover, window, cx| {
+            let fs = project.read(cx).fs().clone();
+            let server = task_agent().server(fs.clone(), cx.new(agent::ThreadStore::new));
+            let options = cx.new(|cx| {
+                ConfigOptionsView::for_new_session(
+                    vec![
+                        acp::SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            "small",
+                            vec![
+                                acp::SessionConfigSelectOption::new("small", "Small"),
+                                acp::SessionConfigSelectOption::new("large", "Large"),
+                            ],
+                        )
+                        .category(acp::SessionConfigOptionCategory::Model),
+                    ],
+                    Default::default(),
+                    server,
+                    fs,
+                    window,
+                    cx,
+                )
+            });
+            popover.task_options = Some(TaskOptions::Ready(options.clone()));
+            cx.notify();
+            options
+        });
+        cx.run_until_parked();
+        options.update_in(cx, |options, window, cx| {
+            assert!(options.toggle_category_picker(
+                acp::SessionConfigOptionCategory::Model,
+                window,
+                cx
+            ));
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        cx.dispatch_action(menu::SelectLast);
+        cx.simulate_keystrokes("enter");
+        options.read_with(cx, |options, _| {
+            assert_eq!(
+                options.initial_config_options(),
+                [acp::InitialSessionConfigOption::new(
+                    "model",
+                    acp::SessionConfigOptionValue::id("large")
+                ),]
+            );
+        });
+        popover.read_with(cx, |popover, _| assert!(popover.error.is_none()));
         cx.simulate_keystrokes("enter");
         popover.read_with(cx, |popover, cx| {
             assert_eq!(popover.notes.read(cx).text(cx), "plan first");
