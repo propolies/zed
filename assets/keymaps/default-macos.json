@@ -415,6 +415,15 @@
     },
   },
   {
+    "context": "LinearIssuePopover > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "cmd-enter": "menu::Confirm",
+      "shift-enter": "editor::Newline",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "Elicitation || (Elicitation > Editor)",
     "use_key_equivalents": true,
     "bindings": {

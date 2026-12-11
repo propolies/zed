@@ -5783,7 +5783,11 @@ impl ThreadView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.send_commit_and_push(window, cx);
                                             })),
-                                    ),
+                                    )
+                                    .child(issue_popover::create_issue_button(
+                                        self.message_editor.clone(),
+                                        self.is_loading_contents || composer_is_read_only,
+                                    )),
                             )
                             .child(
                                 h_flex()

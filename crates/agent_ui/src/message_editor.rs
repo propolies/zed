@@ -1587,6 +1587,57 @@ impl MessageEditor {
             .detach_and_log_err(cx);
     }
 
+    pub(crate) fn insert_linear_issue_prompt(
+        &mut self,
+        topic: &str,
+        assign_to_me: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let assignment = if assign_to_me {
+            "Assign it to me."
+        } else {
+            "Leave it unassigned."
+        };
+        let prompt: SharedString = format!(
+            "Create a clear and concise linear issue using the linear mcp about: {topic} and add the relevant tags to this issue. {assignment}"
+        ).into();
+        self.editor.update(cx, |editor, cx| {
+            if editor.read_only(cx) {
+                return;
+            }
+            editor.transact(window, cx, |editor, window, cx| {
+                let display = editor.display_snapshot(cx);
+                let ranges = editor
+                    .selections
+                    .all_adjusted(&display)
+                    .into_iter()
+                    .map(|selection| {
+                        display.buffer_snapshot().anchor_before(selection.start)
+                            ..display.buffer_snapshot().anchor_after(selection.end)
+                    })
+                    .collect::<Vec<_>>();
+                editor.insert(&prompt, window, cx);
+                let creases = ranges
+                    .into_iter()
+                    .map(|range| {
+                        crate::mention_set::crease_for_mention(
+                            "Create Issue".into(),
+                            IconName::ListTodo.path().into(),
+                            Some(prompt.clone()),
+                            None,
+                            None,
+                            range,
+                            cx.weak_entity(),
+                        )
+                    })
+                    .collect();
+                editor.fold_creases(creases, false, window, cx);
+                editor.insert(" ", window, cx);
+            });
+        });
+    }
+
     pub fn insert_skill_crease(
         &mut self,
         skill: &AvailableSkill,
@@ -5937,6 +5988,36 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_insert_linear_issue_prompt(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (assign, ending) in [(true, "Assign it to me."), (false, "Leave it unassigned.")] {
+            let (message_editor, cx) = setup_message_editor(cx).await;
+            let prompt = format!(
+                "Create a clear and concise linear issue using the linear mcp about: Fix café search and add the relevant tags to this issue. {ending}"
+            );
+            let draft = format!("Before {prompt} after");
+            let contents = message_editor
+                .update_in(cx, |composer, window, cx| {
+                    composer.set_text("Before after", window, cx);
+                    composer.set_cursor_offset("Before ".len(), window, cx);
+                    composer.insert_linear_issue_prompt("Fix café search", assign, window, cx);
+                    assert_eq!(composer.text(cx), draft);
+                    composer.editor.update(cx, |editor, cx| {
+                        assert_eq!(
+                            fold_ranges(editor, cx),
+                            [Point::new(0, 7)..Point::new(0, (7 + prompt.len()) as u32)]
+                        );
+                    });
+                    composer.contents(true, cx)
+                })
+                .await
+                .expect("issue prompt content")
+                .0;
+            assert_eq!(contents, vec![acp_v2::ContentBlock::from(draft)]);
+        }
     }
 
     #[gpui::test]
