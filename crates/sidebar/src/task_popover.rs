@@ -2,7 +2,7 @@ use agent_client_protocol::v2::schema as acp;
 use agent_ui::thread_metadata_store::ThreadMetadata;
 use agent_ui::{
     Agent, AgentInitialContent, AgentPanel, AgentThreadSource, ConfigOptionsView,
-    CreateThreadOptions,
+    CreateThreadOptions, REVIEW_AND_FIX_PROMPT,
 };
 use anyhow::{Context as _, Result, bail};
 use context_server::{ContextServerId, protocol::InitializedContextServerProtocol, types};
@@ -330,7 +330,7 @@ impl TaskPopover {
         cx.notify();
     }
 
-    fn launch_continuation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_continuation(&mut self, review: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -342,7 +342,13 @@ impl TaskPopover {
         else {
             return;
         };
-        let notes = self.notes.read(cx).text(cx).trim().to_string();
+        let mut notes = self.notes.read(cx).text(cx).trim().to_string();
+        if review && !notes.ends_with(REVIEW_AND_FIX_PROMPT) {
+            if !notes.is_empty() {
+                notes.push_str("\n\n");
+            }
+            notes.push_str(REVIEW_AND_FIX_PROMPT);
+        }
         if notes.is_empty() {
             return;
         }
@@ -822,6 +828,7 @@ impl Render for TaskPopover {
                 .any(|(_, branch)| issue_identifier_from_branch(branch).is_ok())
         });
         let mut content = if self.continuation.is_some() {
+            let can_continue = !self.busy && (!needs_linear || connected);
             v_flex()
                 .gap_2()
                 .child(Label::new("Continue in a New Thread"))
@@ -839,8 +846,19 @@ impl Render for TaskPopover {
                 )
                 .child(
                     h_flex()
-                        .justify_end()
+                        .w_full()
                         .gap_2()
+                        .child(
+                            div().debug_selector(|| "review-continuation".into()).child(
+                                Button::new("review-continuation", "Review and Fix")
+                                    .disabled(!can_continue)
+                                    .tooltip(ui::Tooltip::text(REVIEW_AND_FIX_PROMPT))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.launch_continuation(true, window, cx)
+                                    })),
+                            ),
+                        )
+                        .child(div().flex_1())
                         .child(
                             Button::new("cancel-continuation", "Cancel")
                                 .disabled(self.busy)
@@ -849,12 +867,10 @@ impl Render for TaskPopover {
                         .child(
                             Button::new("continue-thread", "Start with Codex")
                                 .disabled(
-                                    self.busy
-                                        || (needs_linear && !connected)
-                                        || self.notes.read(cx).text(cx).trim().is_empty(),
+                                    !can_continue || self.notes.read(cx).text(cx).trim().is_empty(),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.launch_continuation(window, cx)
+                                    this.launch_continuation(false, window, cx)
                                 })),
                         ),
                 )
@@ -982,7 +998,7 @@ impl Render for TaskPopover {
                         if this.has_open_options_menu(cx) {
                             cx.propagate();
                         } else if this.continuation.is_some() {
-                            this.launch_continuation(window, cx);
+                            this.launch_continuation(false, window, cx);
                         } else {
                             this.launch(true, window, cx);
                         }
@@ -993,7 +1009,7 @@ impl Render for TaskPopover {
                 if this.has_open_options_menu(cx) {
                     cx.propagate();
                 } else if this.continuation.is_some() {
-                    this.launch_continuation(window, cx);
+                    this.launch_continuation(false, window, cx);
                 } else {
                     this.launch(this.planning, window, cx);
                 }
@@ -1139,6 +1155,20 @@ mod tests {
     async fn continuation_runs_in_background_and_preserves_user_focus(
         cx: &mut gpui::TestAppContext,
     ) {
+        assert_continuation(false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn review_continuation_starts_with_empty_notes(cx: &mut gpui::TestAppContext) {
+        assert_continuation(true, cx).await;
+    }
+
+    async fn assert_continuation(review: bool, cx: &mut gpui::TestAppContext) {
+        let notes = if review {
+            ""
+        } else {
+            "Check the remaining failure"
+        };
         let project =
             crate::sidebar_tests::init_test_project_with_agent_panel("/my-project", cx).await;
         let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
@@ -1184,7 +1214,7 @@ mod tests {
                     metadata.clone(),
                     vec![(PathBuf::from("/my-project"), "missing-branch".into())],
                     sidebar.downgrade(),
-                    "Check the remaining failure".into(),
+                    notes.into(),
                     window,
                     cx,
                 )
@@ -1194,7 +1224,7 @@ mod tests {
             workspace.active_modal::<TaskPopover>(cx).expect("dialog")
         });
         dialog.update_in(cx, |dialog, window, cx| {
-            dialog.launch_continuation(window, cx)
+            dialog.launch_continuation(review, window, cx)
         });
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<TaskPopover>(cx).is_none())
@@ -1211,7 +1241,7 @@ mod tests {
                     .continuation_prompts
                     .get(&thread_id)
                     .map(String::as_str),
-                Some("Check the remaining failure")
+                Some(if review { REVIEW_AND_FIX_PROMPT } else { notes })
             );
         });
         assert_eq!(
@@ -1228,7 +1258,7 @@ mod tests {
                     metadata,
                     vec![(PathBuf::from("/my-project"), "main".into())],
                     sidebar.downgrade(),
-                    "Check the remaining failure".into(),
+                    notes.into(),
                     window,
                     cx,
                 )
@@ -1240,7 +1270,14 @@ mod tests {
                 .expect("retry dialog")
         });
         cx.run_until_parked();
-        cx.dispatch_action(editor::actions::Newline);
+        if review {
+            let button = cx
+                .debug_bounds("review-continuation")
+                .expect("review button");
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+        } else {
+            cx.dispatch_action(editor::actions::Newline);
+        }
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<TaskPopover>(cx).is_none());
         });

@@ -12594,6 +12594,72 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_sticky_user_message_tracks_the_visible_reply(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let (thread, list) =
+            view.read_with(cx, |view, _| (view.thread.clone(), view.list_state.clone()));
+        for prompt in [
+            "First question\nwith details".repeat(12),
+            "Second question".into(),
+        ] {
+            connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+                acp_v1::ContentChunk::new("A long response.\n\n".repeat(100).into()),
+            )]);
+            thread
+                .update(cx, |thread, cx| thread.send_raw(&prompt, cx))
+                .await
+                .expect("send prompt");
+            cx.run_until_parked();
+        }
+
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        cx.run_until_parked();
+        let second = cx
+            .debug_bounds("sticky-user-message-2")
+            .expect("latest prompt");
+        assert_eq!(second.top(), list.viewport_bounds().top());
+        assert!(cx.debug_bounds("sticky-user-message-0").is_none());
+
+        view.update(cx, |view, cx| view.scroll_to_entry(2, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sticky-user-message-0").is_none());
+        assert!(cx.debug_bounds("sticky-user-message-2").is_none());
+
+        view.update(cx, |view, cx| view.scroll_to_entry(1, cx));
+        cx.run_until_parked();
+        let first = cx
+            .debug_bounds("sticky-user-message-0")
+            .expect("earlier prompt");
+        assert_eq!(first, second);
+        assert!(cx.debug_bounds("sticky-user-message-2").is_none());
+
+        let reply = list.bounds_for_item(1).expect("first reply");
+        view.update(cx, |_, cx| {
+            list.scroll_to(ListOffset {
+                item_ix: 1,
+                offset_in_item: reply.size.height - first.size.height * 0.5,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let pushed = cx
+            .debug_bounds("sticky-user-message-0")
+            .expect("outgoing prompt");
+        let next = list.bounds_for_item(2).expect("next prompt");
+        assert_eq!(pushed.bottom(), next.top());
+        assert!(pushed.top() < first.top());
+
+        view.update(cx, |view, cx| view.scroll_to_top(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sticky-user-message-0").is_none());
+    }
+
+    #[gpui::test]
     async fn test_restore_scroll_position_survives_deferred_markdown_parsing(
         cx: &mut TestAppContext,
     ) {
@@ -15929,6 +15995,26 @@ pub(crate) mod tests {
     async fn test_commit_and_push_shortcut_preserves_draft_and_queues_while_busy(
         cx: &mut TestAppContext,
     ) {
+        assert_prompt_shortcut(
+            "commit-and-push",
+            "commit and push all the changes we have on this branch",
+            cx,
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_review_and_fix_shortcut_preserves_draft_and_queues_while_busy(
+        cx: &mut TestAppContext,
+    ) {
+        assert_prompt_shortcut("review-and-fix", crate::REVIEW_AND_FIX_PROMPT, cx).await;
+    }
+
+    async fn assert_prompt_shortcut(
+        selector: &'static str,
+        prompt: &'static str,
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         let connection = StubAgentConnection::new();
         let (conversation, cx) =
@@ -15939,11 +16025,11 @@ pub(crate) mod tests {
             editor.set_text("Keep this unfinished draft", window, cx)
         });
         let thread_view = active_thread(&conversation, cx);
-        thread_view.update_in(cx, |view, window, cx| view.send_commit_and_push(window, cx));
         cx.run_until_parked();
-        let expected = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-            "commit and push all the changes we have on this branch",
-        ))];
+        let button = cx.debug_bounds(selector).expect("chat shortcut");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let expected = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))];
         thread_view.read_with(cx, |view, cx| {
             let thread = view.thread.read(cx);
             let message = thread
@@ -15958,7 +16044,8 @@ pub(crate) mod tests {
             composer.read_with(cx, |editor, cx| editor.text(cx)),
             "Keep this unfinished draft"
         );
-        thread_view.update_in(cx, |view, window, cx| view.send_commit_and_push(window, cx));
+        let button = cx.debug_bounds(selector).expect("chat shortcut while busy");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         thread_view.read_with(cx, |view, _| {
             assert_eq!(view.message_queue.len(), 1);

@@ -1,8 +1,8 @@
 use crate::{CommonAnimationExt, DiffStat, GradientFade, HighlightedLabel, Tooltip, prelude::*};
 
 use gpui::{
-    Animation, AnimationExt, ClickEvent, Hsla, MouseButton, SharedString,
-    WindowBackgroundAppearance, pulsating_between,
+    Anchor, Animation, AnimationExt, Bounds, ClickEvent, Hsla, MouseButton, SharedString,
+    WindowBackgroundAppearance, anchored, canvas, point, pulsating_between,
 };
 use itertools::Itertools as _;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -15,6 +15,55 @@ pub enum AgentThreadStatus {
     Running,
     WaitingForConfirmation,
     Error,
+}
+
+impl AgentThreadStatus {
+    fn tooltip_content(self) -> Option<AnyElement> {
+        let (icon, color, label) = match self {
+            Self::Error => (IconName::Close, Color::Error, "Thread has an Error"),
+            Self::WaitingForConfirmation => (
+                IconName::Warning,
+                Color::Warning,
+                "Waiting for Confirmation",
+            ),
+            _ => return None,
+        };
+        Some(
+            h_flex()
+                .gap_1()
+                .child(Icon::new(icon).size(IconSize::Small).color(color))
+                .child(Label::new(label))
+                .into_any_element(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct ThreadTitleTooltip {
+    row: Bounds<Pixels>,
+    title: SharedString,
+    status: AgentThreadStatus,
+}
+
+impl Render for ThreadTitleTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        anchored()
+            .anchor(Anchor::BottomLeft)
+            .attach(self.row, Anchor::TopLeft)
+            .offset(point(px(0.), px(-4.)))
+            .child(
+                v_flex()
+                    .debug_selector(|| "thread-title-tooltip".into())
+                    .elevation_2(cx)
+                    .font(theme::theme_settings(cx).ui_font(cx).clone())
+                    .max_w((window.rem_size() * 32.).min(window.viewport_size().width))
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(Label::new(self.title.clone()))
+                    .children(self.status.tooltip_content()),
+            )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +91,7 @@ pub struct ThreadItem {
     icon_visible: bool,
     custom_icon_from_external_svg: Option<SharedString>,
     title: SharedString,
+    title_tooltip: Option<SharedString>,
     title_slot: Option<AnyElement>,
     title_label_color: Option<Color>,
     title_generating: bool,
@@ -81,6 +131,7 @@ impl ThreadItem {
             icon_visible: true,
             custom_icon_from_external_svg: None,
             title: title.into(),
+            title_tooltip: None,
             title_slot: None,
             title_label_color: None,
             title_generating: false,
@@ -179,6 +230,11 @@ impl ThreadItem {
         self
     }
 
+    pub fn title_tooltip(mut self, title: SharedString) -> Self {
+        self.title_tooltip = Some(title);
+        self
+    }
+
     pub fn title_slot(mut self, element: impl IntoElement) -> Self {
         self.title_slot = Some(element.into_any_element());
         self
@@ -274,7 +330,7 @@ impl ThreadItem {
 }
 
 impl RenderOnce for ThreadItem {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = cx.theme().colors();
         let raw_bg = self.base_bg.unwrap_or(color.surface_background);
         // The fade gradient paints a solid color over the title to blend it into
@@ -438,11 +494,6 @@ impl RenderOnce for ThreadItem {
         let has_project_paths = project_paths.is_some();
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
-
-        let show_tooltip = matches!(
-            self.status,
-            AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -684,29 +735,38 @@ impl RenderOnce for ThreadItem {
                         }),
                 )
             })
-            .when(show_tooltip, |this| {
+            .map(|this| {
                 let status = self.status;
-                this.tooltip(Tooltip::element(move |_, _| match status {
-                    AgentThreadStatus::Error => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
+                if let Some(title) = self.title_tooltip {
+                    let tooltip = window.use_keyed_state((self.id, "title-tooltip"), cx, |_, _| {
+                        ThreadTitleTooltip::default()
+                    });
+                    let view = tooltip.clone();
+                    this.child(
+                        canvas(
+                            move |row, _, cx| {
+                                tooltip.update(cx, |tooltip, _| {
+                                    *tooltip = ThreadTitleTooltip { row, title, status };
+                                });
+                            },
+                            |_, _, _, _| {},
                         )
-                        .child(Label::new("Thread has an Error"))
-                        .into_any_element(),
-                    AgentThreadStatus::WaitingForConfirmation => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::Small)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new("Waiting for Confirmation"))
-                        .into_any_element(),
-                    _ => gpui::Empty.into_any_element(),
-                }))
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .tooltip(move |_, _| view.clone().into())
+                } else if matches!(
+                    status,
+                    AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
+                ) {
+                    this.tooltip(Tooltip::element(move |_, _| {
+                        status
+                            .tooltip_content()
+                            .unwrap_or_else(|| gpui::Empty.into_any_element())
+                    }))
+                } else {
+                    this
+                }
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
     }

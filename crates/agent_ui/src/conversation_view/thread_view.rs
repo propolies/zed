@@ -1,5 +1,5 @@
 use crate::{
-    CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    CycleResponseSpeed, DEFAULT_THREAD_TITLE, REVIEW_AND_FIX_PROMPT, SelectPermissionGranularity,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -74,6 +74,8 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 /// Most agents echo an accepted prompt almost immediately, so the in-flight status row
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
+
+const COMMIT_AND_PUSH_PROMPT: &str = "commit and push all the changes we have on this branch";
 
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
 
@@ -1887,6 +1889,21 @@ impl ThreadView {
         })
     }
 
+    fn submission_preview(content: &[acp_v2::ContentBlock]) -> SharedString {
+        let preview: String = Self::submission_text_parts(content, " ")
+            .flat_map(str::chars)
+            .take(201)
+            .map(|character| {
+                if character.is_whitespace() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect();
+        util::truncate_and_trailoff(&preview, 200).into()
+    }
+
     fn restore_submission(
         &mut self,
         submission_id: SubmissionId,
@@ -2005,12 +2022,6 @@ impl ThreadView {
                             SubmissionState::Cancelled => ("Cancelled".into(), None, true),
                             _ => ("Message".into(), None, false),
                         };
-                    let preview: String =
-                        Self::submission_text_parts(&record.content, " ")
-                            .flat_map(str::chars)
-                            .take(201)
-                            .map(|character| if character.is_whitespace() { ' ' } else { character })
-                            .collect();
                     (
                         submission_id,
                         status,
@@ -2020,7 +2031,7 @@ impl ThreadView {
                             record.state,
                             SubmissionState::Failed(_) | SubmissionState::Cancelled
                         ),
-                        SharedString::from(util::truncate_and_trailoff(&preview, 200)),
+                        Self::submission_preview(&record.content),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2219,7 +2230,7 @@ impl ThreadView {
         }
     }
 
-    pub(super) fn send_commit_and_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_shortcut(&mut self, prompt: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_loading_contents || self.is_subagent() {
             return;
         }
@@ -2239,9 +2250,7 @@ impl ThreadView {
                 cx,
             );
             editor.set_message(
-                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    "commit and push all the changes we have on this branch",
-                ))],
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))],
                 window,
                 cx,
             );
@@ -5637,6 +5646,26 @@ impl ThreadView {
         )
     }
 
+    fn render_prompt_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: IconName,
+        prompt: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div().debug_selector(|| id.into()).child(
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .start_icon(Icon::new(icon).size(IconSize::Small))
+                .disabled(self.is_loading_contents)
+                .tooltip(Tooltip::text(format!("Send: {prompt}")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.send_shortcut(prompt, window, cx);
+                })),
+        )
+    }
+
     pub(crate) fn render_message_editor(
         &mut self,
         window: &mut Window,
@@ -5766,7 +5795,10 @@ impl ThreadView {
                                     .flex_wrap()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
-                                    .child(self.render_follow_toggle(cx))
+                                    .child(issue_popover::create_issue_button(
+                                        self.message_editor.clone(),
+                                        self.is_loading_contents || composer_is_read_only,
+                                    ))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -5774,19 +5806,19 @@ impl ThreadView {
                                             .children(self.render_fast_mode_control(cx))
                                             .children(self.render_thinking_control(cx)),
                                     })
-                                    .child(
-                                        Button::new("commit-and-push", "Commit & Push")
-                                            .label_size(LabelSize::Small)
-                                            .start_icon(Icon::new(IconName::GitCommit).size(IconSize::Small))
-                                            .disabled(self.is_loading_contents)
-                                            .tooltip(Tooltip::text("Send: commit and push all the changes we have on this branch"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send_commit_and_push(window, cx);
-                                            })),
-                                    )
-                                    .child(issue_popover::create_issue_button(
-                                        self.message_editor.clone(),
-                                        self.is_loading_contents || composer_is_read_only,
+                                    .child(self.render_prompt_button(
+                                        "review-and-fix",
+                                        "Review and Fix",
+                                        IconName::ListTodo,
+                                        REVIEW_AND_FIX_PROMPT,
+                                        cx,
+                                    ))
+                                    .child(self.render_prompt_button(
+                                        "commit-and-push",
+                                        "Commit & Push",
+                                        IconName::GitCommit,
+                                        COMMIT_AND_PUSH_PROMPT,
+                                        cx,
                                     )),
                             )
                             .child(
@@ -7047,6 +7079,24 @@ impl ThreadView {
 
         let has_selection = has_editor_selection || has_terminal_selection;
 
+        let following = self.is_following(cx);
+        let verb = if following {
+            "Stop Following"
+        } else {
+            "Follow"
+        };
+        let article = if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
+            "the "
+        } else {
+            ""
+        };
+        let follow_entry = ContextMenuEntry::new(format!("{verb} {article}{}", self.agent_id))
+            .icon(IconName::Crosshair)
+            .icon_size(IconSize::XSmall)
+            .icon_color(Color::Muted)
+            .action(Follow.boxed_clone())
+            .handler(window.handler_for(&cx.entity(), Self::toggle_following));
+
         ContextMenu::build(window, cx, move |menu, _window, _cx| {
             menu.key_context("AddContextMenu")
                 .item(
@@ -7152,6 +7202,8 @@ impl ThreadView {
                             }
                         }),
                 )
+                .separator()
+                .item(follow_entry)
         })
     }
 
@@ -7172,45 +7224,6 @@ impl ThreadView {
                     editor.insert_skill_crease(&skill, window, cx);
                 });
             })
-    }
-
-    fn render_follow_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let following = self.is_following(cx);
-
-        let tooltip_label = if following {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Stop Following the {}", self.agent_id)
-            } else {
-                format!("Stop Following {}", self.agent_id)
-            }
-        } else {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Follow the {}", self.agent_id)
-            } else {
-                format!("Follow {}", self.agent_id)
-            }
-        };
-
-        IconButton::new("follow-agent", IconName::Crosshair)
-            .icon_size(IconSize::Small)
-            .icon_color(Color::Muted)
-            .toggle_state(following)
-            .selected_icon_color(Some(Color::Custom(cx.theme().players().agent().cursor)))
-            .tooltip(move |_window, cx| {
-                if following {
-                    Tooltip::for_action(tooltip_label.clone(), &Follow, cx)
-                } else {
-                    Tooltip::with_meta(
-                        tooltip_label.clone(),
-                        Some(&Follow),
-                        "Track the agent's location as it reads and edits files.",
-                        cx,
-                    )
-                }
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_following(window, cx);
-            }))
     }
 }
 
@@ -7632,6 +7645,79 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    fn render_sticky_user_message(&self) -> gpui::ContainerQuery {
+        fn prompt(entry: &AgentThreadEntry) -> Option<&acp_thread::UserMessage> {
+            entry
+                .user_message()
+                .filter(|message| !message.content.source_blocks().is_empty())
+        }
+
+        let thread = self.thread.clone();
+        let list = self.list_state.clone();
+        // The list resolves its final scroll position during prepaint, including when
+        // following a streaming reply or restoring a thread with unmeasured entries.
+        gpui::container_query(move |size, _, cx| {
+            let entries = thread.read(cx).entries();
+            let first = list.logical_scroll_top().item_ix;
+            let Some((index, message)) = entries
+                .iter()
+                .enumerate()
+                .take(first)
+                .rev()
+                .find_map(|(index, entry)| prompt(entry).map(|message| (index, message)))
+            else {
+                return Empty.into_any_element();
+            };
+            let viewport = list.viewport_bounds();
+            let mut offset = px(0.);
+            for (index, entry) in entries.iter().enumerate().skip(first) {
+                let Some(bounds) = list.bounds_for_item(index) else {
+                    break;
+                };
+                let top = bounds.top() - viewport.top();
+                if top >= size.height {
+                    break;
+                }
+                if prompt(entry).is_some() {
+                    if top <= px(0.) {
+                        return Empty.into_any_element();
+                    }
+                    offset = top - size.height;
+                    break;
+                }
+            }
+
+            let preview = Self::submission_preview(message.content.source_blocks());
+            let colors = cx.theme().colors();
+            let header = h_flex()
+                .debug_selector(|| format!("sticky-user-message-{index}"))
+                .relative()
+                .top(offset)
+                .size_full()
+                .justify_center()
+                .block_mouse_except_scroll()
+                .bg(colors.panel_background_for_overlay())
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .when_some(
+                            AgentSettings::get_global(cx).max_content_width,
+                            |this, width| this.max_w(width),
+                        )
+                        .px_4()
+                        .child(Label::new(preview).truncate()),
+                );
+            div().size_full().child(header).into_any_element()
+        })
+        .absolute()
+        .top_0()
+        .left_0()
+        .h_8()
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -14201,7 +14287,15 @@ impl Render for ThreadView {
                 if has_messages {
                     this.flex_1()
                         .size_full()
-                        .child(self.render_entries(cx))
+                        .child(
+                            v_flex()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(self.render_entries(cx))
+                                .child(self.render_sticky_user_message()),
+                        )
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
@@ -14948,6 +15042,17 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn submission_preview_flattens_lines_and_truncates_long_messages() {
+        let preview = ThreadView::submission_preview(&[
+            "First line\nSecond line\t".into(),
+            "界".repeat(300).into(),
+        ]);
+        assert!(preview.starts_with("First line Second line "));
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), 201);
+    }
 
     #[test]
     fn submission_preview_and_copy_separate_attachments_but_not_adjacent_text() {

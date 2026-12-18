@@ -1558,6 +1558,39 @@ async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_thread_title_tooltip_appears_above_the_row(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_named_thread_metadata(
+        "long-title",
+        "Review the changes on this branch and check the new sidebar hover behavior for long thread titles",
+        &project,
+        cx,
+    )
+    .await;
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        sidebar.list_state.bounds_for_item(1).expect("thread row")
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    let tooltip = cx
+        .debug_bounds("thread-title-tooltip")
+        .expect("full thread title");
+    assert!(tooltip.bottom() <= row.top(), "{tooltip:?} above {row:?}");
+    assert!(tooltip.size.height > cx.update(|window, _| window.line_height()) * 2.);
+    cx.simulate_mouse_move(
+        row.bottom_right() + point(px(4.), px(4.)),
+        None,
+        Modifiers::default(),
+    );
+    assert!(cx.debug_bounds("thread-title-tooltip").is_none());
+}
+
+#[gpui::test]
 async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));

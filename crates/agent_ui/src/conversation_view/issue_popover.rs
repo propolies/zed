@@ -10,9 +10,10 @@ pub(super) fn create_issue_button(
     PopoverMenu::new("create-issue-menu")
         .anchor(gpui::Anchor::BottomLeft)
         .trigger_with_tooltip(
-            Button::new("create-issue", "Create Issue")
-                .start_icon(Icon::new(IconName::ListTodo).size(IconSize::Small))
-                .label_size(LabelSize::Small)
+            IconButton::new("create-issue", IconName::ListTodo)
+                .aria_label("Create Linear Issue")
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
                 .disabled(disabled),
             Tooltip::text("Add a Linear issue prompt to this message"),
         )

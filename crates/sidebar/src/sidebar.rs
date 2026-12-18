@@ -4968,23 +4968,6 @@ impl Sidebar {
         self.update_entries(cx);
     }
 
-    fn stop_thread(&mut self, thread_id: &agent_ui::ThreadId, cx: &mut Context<Self>) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-
-        let workspaces: Vec<_> = multi_workspace.read(cx).workspaces().cloned().collect();
-        for workspace in workspaces {
-            if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                let cancelled =
-                    agent_panel.update(cx, |panel, cx| panel.cancel_thread(thread_id, cx));
-                if cancelled {
-                    return;
-                }
-            }
-        }
-    }
-
     /// Find the entry to select after the entry at `current_position` is
     /// removed: the nearest activatable entry in the same project section,
     /// below first, then above. Only when that section has no other
@@ -7108,7 +7091,7 @@ impl Sidebar {
                 |buttons, panel| {
                     buttons.child(
                         IconButton::new(("stop-dev-servers", ix), IconName::Stop)
-                            .icon_size(IconSize::Small)
+                            .aria_label("Stop Dev Servers")
                             .icon_color(Color::Info)
                             .style(ButtonStyle::Tinted(TintColor::Accent))
                             .tooltip(Tooltip::text("Stop Dev Servers"))
@@ -7167,7 +7150,7 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
-        let can_request_stop = matches!(
+        let thread_is_active = matches!(
             thread.status,
             AgentThreadStatus::Running
                 | AgentThreadStatus::WaitingForConfirmation
@@ -7216,6 +7199,9 @@ impl Sidebar {
             title
         };
         let thread_item = ThreadItem::new(id, title)
+            .when(!is_renaming, |this| {
+                this.title_tooltip(metadata.display_title())
+            })
             .when(!grouped, |this| {
                 this.branch_layout(branch_user, branch_issue)
             })
@@ -7329,24 +7315,8 @@ impl Sidebar {
                             })
                         });
 
-                let contextual_action: Option<AnyElement> = if can_request_stop {
-                    Some(
-                        IconButton::new("stop-thread", IconName::Stop)
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Error)
-                            .style(ButtonStyle::Tinted(TintColor::Error))
-                            .tooltip(Tooltip::text(
-                                if thread.status == AgentThreadStatus::Unconfirmed {
-                                    "Request Stop (Activity Unconfirmed)"
-                                } else {
-                                    "Stop Generation"
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.stop_thread(&thread_id_for_actions, cx);
-                            }))
-                            .into_any_element(),
-                    )
+                let contextual_action: Option<AnyElement> = if thread_is_active {
+                    None
                 } else {
                     match thread.draft {
                         Some(DraftKind::Empty | DraftKind::WithContent) => Some(
@@ -7408,7 +7378,7 @@ impl Sidebar {
                             metadata.folder_paths().paths().first().cloned(),
                             cx,
                         ))
-                        .when(grouped && can_request_stop, |this| {
+                        .when(grouped && thread_is_active, |this| {
                             this.when_some(session_id_for_delete.clone(), |this, session_id| {
                                 this.child(
                                     IconButton::new(

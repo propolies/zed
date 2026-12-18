@@ -262,6 +262,7 @@ pub(crate) fn open_abs_path_at_point(
 }
 
 pub const DEFAULT_THREAD_TITLE: &str = "New Agent Thread";
+pub const REVIEW_AND_FIX_PROMPT: &str = "Review all changes on this branch and fix any issues you're confident about. If you're unsure whether something is an issue or how to fix it, report it to me and wait for my confirmation before changing it.";
 const PARALLEL_AGENT_LAYOUT_BACKFILL_KEY: &str = "parallel_agent_layout_backfilled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
