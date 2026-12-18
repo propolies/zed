@@ -7,6 +7,7 @@ build_flag="--release"
 zed_features=""
 remote_server_features=""
 target_dir="release"
+app_only=false
 open_result=false
 local_install=false
 can_code_sign=false
@@ -22,6 +23,7 @@ Usage: ${0##*/} [options] [architecture=host]
 Build the application bundle for macOS.
 
 Options:
+  -a    Build only the app and DMG, without the remote server or debug symbols.
   -d    Compile in debug mode
   -o    Open dir with the resulting DMG or launch the app itself in local mode.
   -i    Install the resulting DMG into /Applications.
@@ -29,9 +31,10 @@ Options:
   "
 }
 
-while getopts 'dloih' flag
+while getopts 'adloih' flag
 do
     case "${flag}" in
+        a) app_only=true;;
         o) open_result=true;;
         d)
             export CARGO_INCREMENTAL=true
@@ -112,9 +115,10 @@ if [[ "$target_dir" = "release" ]]; then
 else
     cargo --config .cargo/bundle-config.toml build ${build_flag} ${zed_features} --package zed --package cli --target $target_triple
 fi
-# Build remote_server in separate invocation to prevent feature unification from other crates
-# from influencing dynamic libraries required by it.
-cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+if [[ "$app_only" = false ]]; then
+    # Build remote_server separately so feature unification doesn't change its dynamic dependencies.
+    cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+fi
 
 echo "Creating application bundle"
 pushd crates/zed
@@ -193,7 +197,7 @@ function download_and_unpack() {
         exit 1
     fi
 
-    tar -xvz -C "$temp_dir" -f "$archive" $path_to_unpack
+    tar -xvz -C "$temp_dir" -f "$archive" "./$path_to_unpack"
 
     mv "$temp_dir/$path_to_unpack" "$target_path"
 
@@ -233,10 +237,8 @@ function sign_app_binaries() {
     echo "Downloading git binary"
     download_git "${target_triple}" "${app_path}/Contents/MacOS/git"
 
-    # Note: The app identifier for our development builds is the same as the app identifier for nightly.
-    cp crates/zed/contents/$channel/embedded.provisionprofile "${app_path}/Contents/"
-
     if [[ $can_code_sign = true ]]; then
+        cp crates/zed/contents/$channel/embedded.provisionprofile "${app_path}/Contents/"
         echo "Code signing binaries"
         # sequence of codesign commands modeled after this example: https://developer.apple.com/forums/thread/701514
         /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
@@ -244,20 +246,11 @@ function sign_app_binaries() {
         /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/zed/resources/zed.entitlements --sign "$IDENTITY" "${app_path}/Contents/MacOS/zed" -v
         /usr/bin/codesign --force --timestamp --options runtime --entitlements crates/zed/resources/zed.entitlements --sign "$IDENTITY" "${app_path}" -v
     else
-        echo "One or more of the following variables are missing: MACOS_CERTIFICATE, MACOS_CERTIFICATE_PASSWORD, APPLE_NOTARIZATION_KEY, APPLE_NOTARIZATION_KEY_ID, APPLE_NOTARIZATION_ISSUER_ID"
-
-        echo "====== WARNING ======"
-        echo "This bundle is being signed without all entitlements, some features (e.g. universal links) will not work"
-        echo "====== WARNING ======"
-
-        # NOTE: if you need to test universal links you have a few paths forward:
-        # - create a PR and tag it with the `run-bundling` label, and download the .dmg file from there.
-        # - get a signing key for the MQ55VZLNZQ team from Nathan.
-        # - create your own signing key, and update references to MQ55VZLNZQ to your own team ID
-        # then comment out this line.
-        cat crates/zed/resources/zed.entitlements | sed '/com.apple.developer.associated-domains/,+1d' > "${app_path}/Contents/Resources/zed.entitlements"
-
-        codesign --force --deep --entitlements "${app_path}/Contents/Resources/zed.entitlements" --sign ${MACOS_SIGNING_KEY:- -} "${app_path}" -v
+        echo "Signing without a provisioning profile or Apple notarization. Universal links will be unavailable."
+        local signing_key="${MACOS_SIGNING_KEY:--}"
+        codesign --force --sign "$signing_key" "${app_path}/Contents/MacOS/cli"
+        codesign --force --sign "$signing_key" "${app_path}/Contents/MacOS/git"
+        codesign --force --sign "$signing_key" --entitlements crates/zed/resources/zed.entitlements "${app_path}"
     fi
 
     bundle_name=$(basename "$app_path")
@@ -284,12 +277,10 @@ function sign_app_binaries() {
         dmg_target_directory="target/${target_triple}/${target_dir}"
         dmg_source_directory="${dmg_target_directory}/dmg"
         dmg_file_path="${dmg_target_directory}/Zed-${arch_suffix}.dmg"
-        xcode_bin_dir_path="$(xcode-select -p)/usr/bin"
 
         rm -rf ${dmg_source_directory}
         mkdir -p ${dmg_source_directory}
         mv "${app_path}" "${dmg_source_directory}"
-        notarization_key_file=$(mktemp)
 
         echo "Adding symlink to /Applications to ${dmg_source_directory}"
         ln -s /Applications ${dmg_source_directory}
@@ -308,6 +299,8 @@ function sign_app_binaries() {
 
         if [[ $can_code_sign = true ]]; then
             echo "Notarizing DMG with Apple"
+            xcode_bin_dir_path="$(xcode-select -p)/usr/bin"
+            notarization_key_file=$(mktemp)
             /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "$(pwd)/${dmg_file_path}" -v
             echo "$APPLE_NOTARIZATION_KEY" > "$notarization_key_file"
             "${xcode_bin_dir_path}/notarytool" submit --wait --key "$notarization_key_file" --key-id "$APPLE_NOTARIZATION_KEY_ID" --issuer "$APPLE_NOTARIZATION_ISSUER_ID" "${dmg_file_path}"
@@ -374,21 +367,27 @@ function upload_debug_symbols() {
     fi
 }
 
-upload_debug_symbols
-
 # Sentry receives the extracted zed.dwarf, not the binary, so debug symbols
 # must be extracted before the binaries are stripped below. The .dwarf files
 # also keep symbols recoverable when the sentry upload is skipped.
+if [[ "$app_only" = false ]]; then
+    upload_debug_symbols
+fi
+
 if [[ "$target_dir" == "release" && "$local_install" != true ]]; then
-    extract_debug_symbols
+    if [[ "$app_only" = false ]]; then
+        extract_debug_symbols
+        strip -x "target/${target_triple}/${target_dir}/remote-server"
+    fi
     strip -x "target/${target_triple}/${target_dir}/zed"
     strip -x "target/${target_triple}/${target_dir}/cli"
-    strip -x "target/${target_triple}/${target_dir}/remote-server"
 fi
 
 cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 sign_app_binaries
 
-sign_binary "target/$target_triple/release/remote-server"
-gzip -f --stdout --best target/$target_triple/release/remote-server > target/zed-remote-server-macos-$arch_suffix.gz
+if [[ "$app_only" = false ]]; then
+    sign_binary "target/$target_triple/release/remote-server"
+    gzip -f --stdout --best target/$target_triple/release/remote-server > target/zed-remote-server-macos-$arch_suffix.gz
+fi

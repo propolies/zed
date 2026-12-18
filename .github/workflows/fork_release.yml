@@ -1,0 +1,125 @@
+name: Fork release
+
+on:
+  push:
+    branches: [custom]
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    if: >-
+      github.repository == 'propolies/zed' && !github.event.deleted &&
+      contains(github.event.head_commit.message, '[')
+    runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.suffix.outputs.platforms }}
+    steps:
+      - name: Read the release suffix from the pushed commit
+        id: suffix
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              message = json.load(event)["head_commit"]["message"]
+          suffix = re.search(r"\[([^\[\]\r\n]*)\]\Z", message.rstrip())
+          if suffix:
+              platforms = sorted(item.strip() for item in suffix[1].split(","))
+              if platforms in (["mac"], ["win"], ["mac", "win"]):
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                      print(f"platforms={json.dumps(platforms)}", file=output)
+
+  build:
+    needs: select
+    if: needs.select.outputs.platforms != ''
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.select.outputs.platforms) }}
+        arch: [aarch64, x86_64]
+    runs-on: >-
+      ${{ matrix.platform == 'win' && 'windows-2025' ||
+          (matrix.arch == 'aarch64' && 'macos-26' || 'macos-26-intel') }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      # Keep the final link within the memory available on standard hosted runners.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      ZED_UPDATE_EXPLANATION: Download updates for this fork from https://github.com/propolies/zed/releases
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        if: matrix.platform == 'mac'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Build and verify the macOS disk image
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          ./script/bundle-mac -a "$ARCH-apple-darwin"
+          output="target/$ARCH-apple-darwin/release"
+          codesign --verify --deep --strict "$output/dmg/Zed.app"
+          hdiutil verify "$output/Zed-$ARCH.dmg"
+          echo "SETUP_PATH=$output/Zed-$ARCH.dmg" >> "$GITHUB_ENV"
+
+      - name: Build the Windows installer
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: ./script/bundle-windows.ps1 -AppOnly -Architecture $env:ARCH
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ env.SETUP_PATH }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [select, build]
+    if: github.repository == 'propolies/zed' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: installers
+
+      - name: Publish the selected installers together
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORMS: ${{ needs.select.outputs.platforms }}
+        run: |
+          short_sha="${GITHUB_SHA:0:12}"
+          assets=()
+          echo "Zed custom build from $GITHUB_SHA. Installing it can replace Zed stable." > notes.md
+          echo >> notes.md
+          if [[ "$PLATFORMS" == *mac* ]]; then
+            assets+=(installers/Zed-{aarch64,x86_64}.dmg)
+            echo "- **macOS** — Choose aarch64 for Apple silicon or x86_64 for Intel. These builds use ad-hoc signing without Apple notarization. [First launch help](https://support.apple.com/en-us/102445)." >> notes.md
+          fi
+          if [[ "$PLATFORMS" == *win* ]]; then
+            assets+=(installers/Zed-{aarch64,x86_64}.exe)
+            echo "- **Windows** — Choose x86_64 for x64 or aarch64 for ARM64. These installers are unsigned." >> notes.md
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              echo "::error::Missing or empty installer $asset"
+              exit 1
+            fi
+          done
+          gh release create "custom-$short_sha" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zed custom $short_sha" --notes-file notes.md

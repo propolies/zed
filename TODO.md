@@ -18,4 +18,5 @@
 
 ## Releases
 
-- [ ] Check whether we can build and distribute this fork for macOS. If feasible, set up GitHub Releases on our fork and publish the first macOS build.
+- [x] Set up opt-in macOS and Windows releases on the fork using commit message suffixes.
+- [ ] Publish the first macOS build with `[mac]` and verify it launches on a Mac.

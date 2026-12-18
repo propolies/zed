@@ -1,6 +1,7 @@
 [CmdletBinding()]
 Param(
     [Parameter()][Alias('i')][switch]$Install,
+    [Parameter()][switch]$AppOnly,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
     [Parameter()][string]$Name
@@ -40,21 +41,25 @@ function Get-VSArch {
     }
 }
 
-Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
-Pop-Location
-
 $target = "$Architecture-pc-windows-msvc"
 
 if ($Help) {
-    Write-Output "Usage: test.ps1 [-Install] [-Help]"
-    Write-Output "Build the installer for Windows.\n"
+    Write-Output "Usage: bundle-windows.ps1 [-Architecture <arch>] [-AppOnly] [-Install] [-Help]"
+    Write-Output "Build the installer for Windows."
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
+    Write-Output "  -AppOnly          Build only the installer, without the remote server or debug symbols."
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $visualStudio) {
+    throw "Visual Studio with the MSVC C++ build tools is required."
+}
+& "$visualStudio\Common7\Tools\Launch-VsDevShell.ps1" -SkipAutomaticLocation -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
 
 Push-Location -Path crates/zed
 $channel = Get-Content "RELEASE_CHANNEL"
@@ -317,9 +322,6 @@ function BuildInstaller {
         }
     }
 
-    # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
-    # Currently, we are using Windows 2022 runner.
-    # Windows runner 2025 doesn't have iscc in PATH for now, https://github.com/actions/runner-images/issues/11228
     $innoSetupPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
     $definitions = @{
@@ -377,15 +379,17 @@ CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
-BuildRemoteServer
+if (-not $AppOnly) {
+    BuildRemoteServer
+    ZipZedAndItsFriendsDebug
+}
 MakeAppx
 SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
 DownloadConpty
 CollectFiles
 BuildInstaller
 
-if($env:CI) {
+if ($env:CI -and -not $AppOnly) {
     UploadToSentry
 }
 

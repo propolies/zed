@@ -2,6 +2,22 @@
 
 This guide covers the changes on `custom`. See [TODO.md](TODO.md) for planned work.
 
+## GitHub releases
+
+The [fork release workflow](.github/workflows/fork_release.yml) checks the **last commit** in each push to `custom` on `propolies/zed`. End the full commit message with one of these lowercase suffixes. A push without a valid suffix skips the builds.
+
+| Example commit message | Installers |
+| --- | --- |
+| `Fix sidebar scrolling [mac]` | macOS disk images for Apple silicon and Intel |
+| `Fix terminal startup [win]` | Windows installers for ARM64 and x64 |
+| `Update agent chat [mac, win]` | All four installers in one release |
+
+Spaces around the comma are optional and either order works. If the commit has a body, put the suffix at the end of the body. After all selected builds succeed, the workflow publishes only to [this fork's GitHub Releases](https://github.com/propolies/zed/releases) with a tag like `custom-857b3aa3f63e`.
+
+Choose `aarch64` for Apple silicon or Windows on ARM, and `x86_64` for Intel Macs or x64 Windows. These builds use the standard Zed stable install locations and can replace an existing Zed installation. Download updates from the fork's releases page. The builds skip upstream auto-updates.
+
+The Mac app uses an ad-hoc signature without Apple notarization. No paid developer account or App Store submission is involved. If macOS blocks first launch and you trust the download, follow [Apple's Open Anyway instructions](https://support.apple.com/en-us/102445). The Windows installers are unsigned and may also trigger a warning.
+
 ## Start a Linear task
 
 Hover over a project heading in the **Threads** sidebar, choose **Start New Task**, and paste a Linear branch name such as `propolies/dev-42-fix-search`. The branch name must be unused locally.
