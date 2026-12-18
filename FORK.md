@@ -8,13 +8,13 @@ The [fork release workflow](.github/workflows/fork_release.yml) checks the **las
 
 | Example commit message | Installers |
 | --- | --- |
-| `Fix sidebar scrolling [mac]` | macOS disk images for Apple silicon and Intel |
+| `Fix sidebar scrolling [mac]` | macOS disk image for Apple silicon only |
 | `Fix terminal startup [win]` | Windows installers for ARM64 and x64 |
-| `Update agent chat [mac, win]` | All four installers in one release |
+| `Update agent chat [mac, win]` | All three installers in one release |
 
 Spaces around the comma are optional and either order works. If the commit has a body, put the suffix at the end of the body. After all selected builds succeed, the workflow publishes only to [this fork's GitHub Releases](https://github.com/propolies/zed/releases) with a tag like `custom-857b3aa3f63e`.
 
-Choose `aarch64` for Apple silicon or Windows on ARM, and `x86_64` for Intel Macs or x64 Windows. These builds use the standard Zed stable install locations and can replace an existing Zed installation. Download updates from the fork's releases page. The builds skip upstream auto-updates.
+On a Mac with Apple silicon, download `Zed-aarch64.dmg`. On Windows, choose `aarch64` for ARM64 or `x86_64` for x64. These builds use the standard Zed stable install locations and can replace an existing Zed installation. Download updates from the fork's releases page. The builds skip upstream auto-updates.
 
 The Mac app uses an ad-hoc signature without Apple notarization. No paid developer account or App Store submission is involved. If macOS blocks first launch and you trust the download, follow [Apple's Open Anyway instructions](https://support.apple.com/en-us/102445). The Windows installers are unsigned and may also trigger a warning.
 

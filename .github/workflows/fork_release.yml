@@ -40,9 +40,10 @@ jobs:
       matrix:
         platform: ${{ fromJSON(needs.select.outputs.platforms) }}
         arch: [aarch64, x86_64]
-    runs-on: >-
-      ${{ matrix.platform == 'win' && 'windows-2025' ||
-          (matrix.arch == 'aarch64' && 'macos-26' || 'macos-26-intel') }}
+        exclude:
+          - platform: mac
+            arch: x86_64
+    runs-on: ${{ matrix.platform == 'mac' && 'macos-26' || 'windows-2025' }}
     env:
       ARCH: ${{ matrix.arch }}
       # Keep the final link within the memory available on standard hosted runners.
@@ -107,8 +108,8 @@ jobs:
           echo "Zed custom build from $GITHUB_SHA. Installing it can replace Zed stable." > notes.md
           echo >> notes.md
           if [[ "$PLATFORMS" == *mac* ]]; then
-            assets+=(installers/Zed-{aarch64,x86_64}.dmg)
-            echo "- **macOS** — Choose aarch64 for Apple silicon or x86_64 for Intel. These builds use ad-hoc signing without Apple notarization. [First launch help](https://support.apple.com/en-us/102445)." >> notes.md
+            assets+=(installers/Zed-aarch64.dmg)
+            echo "- **macOS** — Apple silicon only. This build uses ad-hoc signing without Apple notarization. [First launch help](https://support.apple.com/en-us/102445)." >> notes.md
           fi
           if [[ "$PLATFORMS" == *win* ]]; then
             assets+=(installers/Zed-{aarch64,x86_64}.exe)
